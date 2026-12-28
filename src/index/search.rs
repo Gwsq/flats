@@ -23,6 +23,13 @@
 //!
 //! How much pass 2 reads depends on the data (how many rows score within the
 //! bound's width of the `k`-th best), never whether the answer is right.
+//!
+//! # When the codes do not pay
+//! On some data the bounds rule out almost nothing: near-duplicate rows, or
+//! embeddings with one coordinate far larger than the rest (OpenAI's ada-002),
+//! which stretches the 4-bit scale. Two passes then cost MORE than one, so
+//! [`Strategy::Auto`] first tries the bounds on a small sample of rows and
+//! runs the exhaustive scan when they look too weak ([`codes_pay`]).
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
@@ -47,7 +54,8 @@ pub struct SearchOptions {
 /// The search algorithm. Every strategy returns the same answer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Strategy {
-    /// Two passes when the query can be quantized, else exhaustive.
+    /// Two passes when the query can be quantized and a sample of the rows
+    /// says the codes will rule enough out, else exhaustive.
     #[default]
     Auto,
     /// Score every admitted row from its `f32` vector.
@@ -103,6 +111,16 @@ impl Filter<'_> {
 const ROWS_PER_THREAD: usize = 1 << 16;
 /// Upper bound on threads for one search, whatever the host.
 const MAX_THREADS: usize = 8;
+/// Rows sampled to predict whether two passes pay: one in this many...
+const SAMPLE_EVERY: usize = 128;
+/// ...up to this many. An index too small to give `MIN_SAMPLE` is not sampled.
+const MAX_SAMPLE: usize = 256;
+const MIN_SAMPLE: usize = 128;
+/// Predicted cost per row, relative to scoring its `f32` vector: bounding it
+/// in pass 1, and bounding it again in pass 2. Fitted to `benches/search_file`
+/// and `tests/perf_probe`; they steer speed only, never the answer.
+const BOUND_COST: f64 = 0.2;
+const REFINE_COST: f64 = 0.8;
 /// Candidates above which pass 2 also fans out.
 const RESCORE_PER_THREAD: usize = 1 << 10;
 
@@ -136,7 +154,10 @@ pub(super) fn run(
     let threads = plan_threads(opts.threads, committed);
     let codes = match opts.strategy {
         Strategy::Exhaustive => None,
-        Strategy::Auto | Strategy::Quantized => QueryCodes::new(query),
+        Strategy::Quantized => QueryCodes::new(query),
+        Strategy::Auto => {
+            QueryCodes::new(query).filter(|qc| codes_pay(inner, query, qc, k, filter, committed))
+        }
     };
     let (hits, stats) = match codes {
         Some(qc) => two_pass(inner, query, &qc, k, filter, committed, threads)?,
@@ -374,6 +395,60 @@ fn exhaustive(
 // ---------------------------------------------------------------------------
 // Two passes
 // ---------------------------------------------------------------------------
+
+/// Predict, from evenly spaced rows, whether two passes beat the exhaustive
+/// scan. The sample's own `k`-th best (scaled to its size) stands in for the
+/// real threshold; it is usually lower, so this errs towards the exhaustive
+/// scan. Too few admitted rows to judge by: assume two passes pay.
+fn codes_pay(
+    inner: &FlatIndexInner,
+    query: &[f32],
+    qc: &QueryCodes,
+    k: usize,
+    filter: &Filter<'_>,
+    committed: usize,
+) -> bool {
+    let want = (committed / SAMPLE_EVERY).min(MAX_SAMPLE);
+    if want < MIN_SAMPLE {
+        return true;
+    }
+    let mut scores = Vec::with_capacity(want);
+    let mut uppers = Vec::with_capacity(want);
+    for i in 0..want {
+        // Spread over the whole index: `want <= committed`, so ids are distinct.
+        let id = (i as u64 * committed as u64 / want as u64) as usize;
+        if !filter.admits(id) {
+            continue;
+        }
+        let params = inner.params(id, committed);
+        scores.push(dot(query, inner.row(id, committed)));
+        uppers.push(if params.flags == 0 {
+            let d = qc.dot(inner.codes(id, committed));
+            let d2 = qc.dot(inner.refine_codes(id, committed));
+            let (_, first) = qc.bounds(params, d);
+            let (_, second) = qc.refined_bounds(params, d, inner.refine_params(id, committed), d2);
+            (first, second)
+        } else {
+            (f64::INFINITY, f64::INFINITY)
+        });
+    }
+    let n = scores.len();
+    if n < MIN_SAMPLE {
+        return true;
+    }
+    scores.sort_unstable_by(|a, b| b.total_cmp(a));
+    // `k` of `committed` rows is this many of `n`; u128 because `k` can be
+    // i64::MAX.
+    let rank = (k as u128 * n as u128 / committed as u128).clamp(1, n as u128) as usize;
+    let threshold = f64::from(scores[rank - 1]);
+    let refined = uppers.iter().filter(|u| u.0 >= threshold).count() as f64 / n as f64;
+    let rescored = uppers
+        .iter()
+        .filter(|u| u.0 >= threshold && u.1 >= threshold)
+        .count() as f64
+        / n as f64;
+    BOUND_COST + REFINE_COST * refined + rescored < 1.0
+}
 
 /// One thread's share of pass 1.
 struct Bounded {

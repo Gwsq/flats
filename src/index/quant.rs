@@ -365,6 +365,13 @@ pub(crate) struct QueryCodes {
     rel: f64,
 }
 
+/// Whether a stored scale is one `quantize_row` could have written. A negative
+/// one is damage: it mirrors the row's estimate, so the interval would exclude
+/// the true score.
+fn valid_scale(scale: f64) -> bool {
+    scale.is_finite() && scale >= 0.0
+}
+
 /// Absolute slack: covers `f32` products that underflow (subnormal inputs).
 const ABS_SLACK: f64 = 1e-37;
 
@@ -425,7 +432,7 @@ impl QueryCodes {
         let resid = f64::from(params.resid);
         let recon = f64::from(params.recon);
         let scale = f64::from(params.scale);
-        if params.flags != 0 || !(resid >= 0.0 && recon >= 0.0 && scale.is_finite()) {
+        if params.flags != 0 || !(resid >= 0.0 && recon >= 0.0 && valid_scale(scale)) {
             return OPEN;
         }
         let approx = self.scale * scale * (i64::from(d) - OFFSET * self.sum) as f64;
@@ -471,7 +478,7 @@ impl QueryCodes {
         let resid = f64::from(refine.resid);
         let recon = f64::from(refine.recon);
         if params.flags != 0
-            || !(resid >= 0.0 && recon >= 0.0 && scale.is_finite() && scale2.is_finite())
+            || !(resid >= 0.0 && recon >= 0.0 && valid_scale(scale) && valid_scale(scale2))
         {
             return OPEN;
         }
@@ -638,6 +645,8 @@ mod tests {
         assert_eq!(qc.bounds(bad(1.0, 0.0, f32::NAN, 0), 0), open);
         assert_eq!(qc.bounds(bad(1.0, 0.0, 0.0, 7), 0), open);
         assert_eq!(qc.bounds(bad(f32::INFINITY, 0.0, 0.0, 0), 1), open);
+        // Finite, but the writer never stores a negative scale.
+        assert_eq!(qc.bounds(bad(-1.0, 0.0, 0.0, 0), 1), open);
     }
 
     #[test]
@@ -650,10 +659,18 @@ mod tests {
             recon: 0.0,
             flags: 0,
         };
-        for (scale, resid, recon) in [(f32::NAN, 0.0, 0.0), (1.0, -1.0, 0.0), (1.0, 0.0, f32::NAN)] {
+        for (scale, resid, recon) in [
+            (f32::NAN, 0.0, 0.0),
+            (-1.0, 0.0, 0.0),
+            (1.0, -1.0, 0.0),
+            (1.0, 0.0, f32::NAN),
+        ] {
             let p2 = RefineParams { scale, resid, recon };
             assert_eq!(qc.refined_bounds(p, 0, p2, 0), open);
         }
+        // A damaged first tier opens the refined bound too.
+        let flipped = RowParams { scale: -1.0, ..p };
+        assert_eq!(qc.refined_bounds(flipped, 0, RefineParams::ZERO, 0), open);
         let p2 = RefineParams::from_le_bytes(RefineParams::ZERO.to_le_bytes());
         assert_eq!(p2, RefineParams::ZERO);
     }

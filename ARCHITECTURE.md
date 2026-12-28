@@ -94,6 +94,12 @@ for bit (`quantized_tests` pits them against each other). The data decides
 only how many rows pass 2 reads, never what comes back. At 1M × 768 random
 vectors: ~2% reach pass 2, ~40 are read as `f32`.
 
+On some data the bounds rule out almost nothing (near-duplicate rows, or
+embeddings with one dominant coordinate, such as ada-002), and two passes would
+cost more than one. So a search first tries the bounds on up to 256 rows and
+runs the plain exhaustive scan when they look too weak. Real embeddings can be
+measured with `benches/search_file.rs`.
+
 ```text
 page 0:  header slot A   (64 bytes used)
 page 1:  header slot B   (64 bytes used)

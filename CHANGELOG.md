@@ -38,7 +38,10 @@ follow [docs/versioning.md](docs/versioning.md).
 
 ### Changed
 
-- **Search is ~6× faster at 1M vectors, and still exact.** It scans 4-bit
+- **Search is ~6× faster at 1M random vectors, and still exact.** How much
+  real embeddings gain depends on the model: 2–4× on 300k × 768 InstructorXL,
+  nothing on OpenAI's ada-002, where a sample of the rows detects that the
+  codes cannot help and the plain scan runs instead. It scans 4-bit
   codes of every row (an eighth of the bytes) with a provable error bound per
   row, re-checks the few rows the bound cannot rule out with a second 4-bit
   tier, and scores only the rest from the `f32` vectors; a large collection

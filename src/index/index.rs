@@ -1594,7 +1594,7 @@ mod quantized_tests {
                                 .unwrap()
                                 .0;
                             for threads in [1, 3, 8] {
-                                for strategy in [Strategy::Quantized, Strategy::Exhaustive] {
+                                for strategy in [Strategy::Auto, Strategy::Quantized, Strategy::Exhaustive] {
                                     let got = reader
                                         .search_with(&query, k, l, a, &opts(strategy, threads))
                                         .unwrap()
@@ -1639,6 +1639,47 @@ mod quantized_tests {
         assert!(stats.refined < n / 10, "refined {} of {n}", stats.refined);
         assert!(stats.rescored < n / 200, "re-scored {} of {n}", stats.rescored);
         assert!(stats.rescored <= stats.refined);
+    }
+
+    /// `Auto` must notice when the codes rule nothing out, and stay exact
+    /// whichever way it goes.
+    #[test]
+    fn auto_skips_the_codes_only_when_they_do_not_pay() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, n) = (128, 20_000);
+        let mut r = Rng(9);
+        let query: Vec<f32> = (0..d).map(|j| if j == 5 { 50.0 } else { r.unit() }).collect();
+        for spiky in [false, true] {
+            let path = temp(&dir, &format!("auto{spiky}.idx"));
+            let (mut w, reader) = FlatIndex::create(&path, NonZeroUsize::new(d).unwrap(), n).unwrap();
+            for i in 0..n {
+                let mut v: Vec<f32> = (0..d).map(|_| r.unit()).collect();
+                if spiky {
+                    // One huge shared coordinate, as in ada-002 embeddings:
+                    // it swallows the code scale.
+                    v[5] = 50.0;
+                }
+                w.write_at(i as u64, &v).unwrap();
+            }
+            let run = |k, allowed: Option<&RoaringBitmap>, strategy| {
+                reader.search_with(&query, k, None, allowed, &opts(strategy, 2)).unwrap()
+            };
+            let (got, stats) = run(10, None, Strategy::Auto);
+            assert!(same(&got, &run(10, None, Strategy::Exhaustive).0));
+            assert_eq!(stats.quantized, !spiky, "spiky={spiky}");
+
+            // Asking for every row, or for more than exist, prunes nothing.
+            for k in [n, usize::MAX] {
+                let (got, stats) = run(k, None, Strategy::Auto);
+                assert_eq!(got.len(), n);
+                assert!(!stats.quantized);
+            }
+            // A filter leaving too few rows to judge by.
+            let few: RoaringBitmap = (0..n as u32).step_by(997).collect();
+            let (got, stats) = run(10, Some(&few), Strategy::Auto);
+            assert!(same(&got, &run(10, Some(&few), Strategy::Exhaustive).0));
+            assert!(stats.quantized);
+        }
     }
 
     #[test]
