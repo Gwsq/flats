@@ -3,8 +3,9 @@
 #
 #   scripts/perf_compare.sh <base-ref> [rounds]     # e.g. origin/main 5
 #
-# Builds tests/perf_probe.rs for both (the probe is copied into the base
-# checkout if it predates it), runs them interleaved `rounds` times (default
+# Builds THIS checkout's tests/perf_probe.rs against both (always copied into
+# the base checkout, or a change to the probe would compare two different
+# measurements), runs them interleaved `rounds` times (default
 # 5) so drift on a shared machine hits both alike, and compares the medians.
 # Fails if any measurement is more than PERF_THRESHOLD (default 30) percent
 # slower than the base. Absolute numbers are not the point; only the ratio is.
@@ -18,7 +19,7 @@ cleanup() { git -C "$root" worktree remove --force "$work/base" >/dev/null 2>&1 
 trap cleanup EXIT
 
 git -C "$root" worktree add --detach "$work/base" "$base_ref" >/dev/null
-[ -f "$work/base/tests/perf_probe.rs" ] || cp "$root/tests/perf_probe.rs" "$work/base/tests/"
+cp "$root/tests/perf_probe.rs" "$work/base/tests/"
 
 probe() { # dir target-dir -> path of the built test binary
   (cd "$1" && CARGO_TARGET_DIR="$2" cargo test --release --test perf_probe --no-run --message-format=json 2>/dev/null) \
