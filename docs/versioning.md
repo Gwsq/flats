@@ -56,7 +56,8 @@ does. From 1.0 on, only a major bump breaks anything below.
 
 1. Move `CHANGELOG.md`'s *Unreleased* section under the new version number.
 2. Bump the version in `Cargo.toml`, `sdk/c/Cargo.toml`,
-   `sdk/node/Cargo.toml`, `sdk/node/package.json` and `sdk/python/setup.py`.
+   `sdk/node/Cargo.toml`, `sdk/node/package.json`, `sdk/python/setup.py`
+   and `sdk/java/pom.xml`.
 3. **Python:** `sdk/python/build_wheel.sh`, then `auditwheel repair` on a
    manylinux image.
 4. **Node:** `sdk/node/scripts/prebuild.sh` on each platform, then

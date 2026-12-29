@@ -3,7 +3,7 @@
 This guide covers what every SDK shares: the model, V-SQL, and how to run a
 Flats database well. For language specifics see the SDK guides:
 [Python](../sdk/python/README.md) · [Node.js](../sdk/node/README.md) ·
-[C](../sdk/c/README.md) · [Rust](../README.md#rust).
+[Java](../sdk/java/README.md) · [C](../sdk/c/README.md) · [Rust](../README.md#rust).
 
 ## The model in two minutes
 

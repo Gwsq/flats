@@ -24,7 +24,7 @@ a server: open a directory and query it from the same process. CPU only.
 - **[User guide](docs/guide.md)**: the model, V-SQL, loading data, sizing,
   backups, performance, errors.
 - SDK guides: [Python](sdk/python/README.md) · [Node.js](sdk/node/README.md) ·
-  [C](sdk/c/README.md). Rust: the crate docs (`cargo doc --open`) and below.
+  [Java](sdk/java/README.md) · [C](sdk/c/README.md). Rust: the crate docs (`cargo doc --open`) and below.
 - [Architecture](ARCHITECTURE.md): how it works and what is guaranteed.
 
 ## Quickstart
@@ -87,6 +87,19 @@ db.close();
 ```
 
 An N-API addon over the C ABI, no npm dependencies. See [`sdk/node`](sdk/node).
+
+### Java
+
+```java
+try (Database db = Database.open(Path.of("my-db"))) {
+    db.execute("CREATE COLLECTION docs (id TEXT PRIMARY KEY, vector VECTOR(3)) WITH (capacity = 10000);");
+    db.insert("docs", List.of(Map.of("id", "a", "vector", new float[] {0.1f, 0.9f, 0})));
+    System.out.println(db.search("docs", new float[] {1, 0, 0}).top(5).returning("id", "score").run());
+}
+```
+
+`java.lang.foreign` over the C ABI, Java 24+, no runtime dependencies. See
+[`sdk/java`](sdk/java).
 
 ### C
 
@@ -160,4 +173,5 @@ cargo test --workspace               # + the C ABI (compiles and runs a C progra
 cargo build --release -p flats-c -p flats-node
 python3 -m unittest discover -s sdk/python/tests -t sdk/python
 node --test sdk/node/test/
+mvn -f sdk/java/pom.xml test
 ```
