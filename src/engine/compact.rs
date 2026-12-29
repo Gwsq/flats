@@ -98,7 +98,8 @@ use crate::wal::wal::{Lsn, WalHandle};
 ///     line (and on the interval), so a burst does not have to wait a tick.
 ///
 /// "Allocated" is the ordinal high-water mark; "dead" is allocated minus live,
-/// which also counts ordinals burned by failed appends.
+/// which also counts ordinals burned by failed appends. Rows of a write still
+/// in flight are not dead: a trigger is confirmed with no write in progress.
 ///
 /// If neither fires and the collection fills anyway, inserts are refused with
 /// `CapacityExceeded` — the backstop, not the plan.
@@ -692,11 +693,20 @@ impl Shared {
         let Some(coll) = catalog_snapshot(&self.catalog).get(&id).cloned() else {
             return;
         };
-        let allocated = coll.next_ordinal.load(Ordering::Acquire);
-        let live = coll.meta.live_count();
-        let fire = self
-            .opts
-            .should_compact(coll.config.capacity, allocated, live);
+        let wasteful = || {
+            let allocated = coll.next_ordinal.load(Ordering::Acquire);
+            let live = coll.meta.live_count();
+            self.opts
+                .should_compact(coll.config.capacity, allocated, live)
+        };
+        // A write claims its ordinals before it commits, so until then they
+        // look dead. If a trigger seems to fire, wait out the writes in flight
+        // and count again: only what is still not live by then is dead. The
+        // first, lock-free look keeps the gate open in the ordinary case.
+        let fire = wasteful() && {
+            let _closed = self.gate.close();
+            wasteful()
+        };
         drop(coll);
         if fire {
             // Best-effort, like a checkpoint: a failed compaction changed
@@ -1004,6 +1014,55 @@ mod tests {
         }
         assert!(put(&db, 15).is_err(), "capacity still holds");
         assert_eq!(rows(&db), expect([1, 3, 5, 7, 9, 10, 11, 12, 13, 14]));
+        db.close().unwrap();
+    }
+
+    /// Rows a write has claimed ordinals for but not yet committed are neither
+    /// live nor dead. Counting them as dead made one big insert into a nearly
+    /// full collection start a rebuild with nothing to reclaim.
+    #[test]
+    fn rows_still_being_inserted_are_not_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path(), &[], manual()).unwrap();
+        create_docs(&db, 100);
+        let shared = Arc::clone(&db.compaction);
+        let compactions = || shared.counters.compactions.load(Ordering::Relaxed);
+        let wal = db.wal_handle().unwrap();
+
+        // A bulk insert caught between claiming its ordinals and its commit.
+        let in_flight = shared.gate.enter();
+        let coll = catalog_snapshot(&shared.catalog).get(&0).cloned().unwrap();
+        let start = coll.alloc_ordinals(95).unwrap();
+        drop(coll);
+        std::thread::scope(|s| {
+            let check = s.spawn(|| shared.evaluate(&wal, 0));
+            // Long enough for the check to have read the counts.
+            std::thread::sleep(Duration::from_millis(200));
+            let install = (start..start + 95)
+                .map(|ordinal| crate::wal::wal::Install {
+                    ordinal,
+                    vector: vec![ordinal as f32, 1.0],
+                    metadata: vec![
+                        (0, crate::Value::Int(ordinal as i64)),
+                        (1, crate::Value::Int(ordinal as i64 * 10)),
+                    ],
+                })
+                .collect();
+            db.mutate(0, roaring::RoaringBitmap::new(), install).unwrap();
+            drop(in_flight);
+            check.join().unwrap();
+        });
+        assert_eq!(compactions(), 0, "rebuilt a collection with no dead rows");
+        assert_eq!(rows(&db), expect(0..95));
+
+        // Really dead rows past the same line still trigger one.
+        for id in 0..10 {
+            del(&db, id);
+        }
+        shared.evaluate(&wal, 0);
+        assert_eq!(compactions(), 1);
+        assert_eq!(rows(&db), expect(10..95));
+        drop(wal);
         db.close().unwrap();
     }
 

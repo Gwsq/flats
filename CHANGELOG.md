@@ -81,6 +81,9 @@ follow [docs/versioning.md](docs/versioning.md).
   - a CREATE that couldn't make its files (a full disk) halted the database
     (the files are now made before it is logged);
   - two concurrent bulk inserts could insert the same primary key.
+- **Needless compaction:** a large insert into a nearly full collection could
+  start a rebuild with nothing to reclaim, because rows still being inserted
+  were counted as dead.
 - **Hostile input:** deeply nested or very long predicates crashed the
   process; so did opening a database whose vector index was truncated to
   under 8 bytes.
