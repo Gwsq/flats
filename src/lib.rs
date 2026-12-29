@@ -124,6 +124,16 @@ macro_rules! internal_modules {
     )*};
 }
 
+// The library's share of `platform/`. The rest of that directory (terminal,
+// signals) belongs to the shell binary, which declares it for itself.
+#[cfg(feature = "internals")]
+#[doc(hidden)]
+#[path = "platform/fs.rs"]
+pub mod osfs;
+#[cfg(not(feature = "internals"))]
+#[path = "platform/fs.rs"]
+mod osfs;
+
 internal_modules!(
     cancel, compiler, engine, error, index, metadata, query, simd, sql, vm, wal
 );

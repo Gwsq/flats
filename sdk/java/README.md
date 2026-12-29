@@ -2,7 +2,8 @@
 
 Exact vector search with metadata filters, embedded in your JVM. Calls the
 Flats C library through `java.lang.foreign`: Java 24 or later, no JNI, no
-runtime dependencies. Linux only, like Flats itself.
+runtime dependencies. Linux; macOS and Windows are
+experimental.
 
 For V-SQL and the concepts shared by every SDK, see the
 [user guide](../../docs/guide.md).
@@ -24,8 +25,9 @@ mvn -f sdk/java/pom.xml install             # into your local ~/.m2
 </dependency>
 ```
 
-The jar carries `libflats_c.so` for the architecture it was built on, and
-needs a glibc at least as new as the build machine's (so not Alpine). To use
+The jar carries the native library for the system and architecture it was
+built on. On Linux it needs a glibc at least as new as the build machine's (so
+not Alpine). To use
 another build of the library, set `-Dflats.library=/path/to/libflats_c.so` or
 the `FLATS_LIBRARY` environment variable. The bundled copy is unpacked into
 `java.io.tmpdir`, which must not be mounted `noexec`.

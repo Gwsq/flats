@@ -12,7 +12,7 @@ Build the shared library once, then point Python at it:
 
 ```sh
 cargo build --release -p flats-c
-export FLATS_LIBRARY=$PWD/target/release/libflats_c.so
+export FLATS_LIBRARY=$PWD/target/release/libflats_c.so   # .dylib on macOS, flats_c.dll on Windows
 export PYTHONPATH=$PWD/sdk/python
 python3 -c "import flats; print(flats.version())"
 ```

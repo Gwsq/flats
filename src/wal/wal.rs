@@ -642,7 +642,7 @@ impl Wal {
         // A NEW log's directory entry must be durable before the first write
         // is acknowledged into it, or a power cut can take the file away.
         if !existed && let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            File::open(dir)?.sync_all()?;
+            crate::osfs::sync_dir(dir)?;
         }
 
         // Cut off whatever a crash left past the last valid frame BEFORE the
@@ -652,7 +652,7 @@ impl Wal {
         if let Some(valid_len) = valid_len
             && file.metadata()?.len() > valid_len
         {
-            file.set_len(valid_len)?;
+            crate::osfs::truncate_log(&file, &path, valid_len)?;
             file.sync_data()?;
         }
 
@@ -835,6 +835,7 @@ fn commit_loop<A: Apply>(
         } else if !batch.is_empty() {
             commit_batch(
                 &mut file,
+                &path,
                 &mut applier,
                 &mut next_lsn,
                 &mut batch,
@@ -898,8 +899,10 @@ fn commit_loop<A: Apply>(
 
 /// Assign LSNs, write every frame, ONE fsync for the whole batch (group
 /// commit), then apply post-fsync and ack each waiter. Drains `batch`.
+#[allow(clippy::too_many_arguments)]
 fn commit_batch<A: Apply>(
     file: &mut File,
+    path: &Path,
     applier: &mut A,
     next_lsn: &mut u64,
     batch: &mut Vec<Pending>,
@@ -955,8 +958,8 @@ fn commit_batch<A: Apply>(
         file.write_all(frame_buf)?;
         fail_point!("wal.before_fsync");
         // fdatasync: we need the data + the file-size growth, not mtime.
-        // NOTE: on macOS sync_data/fsync does NOT flush the drive cache; use
-        // F_FULLFSYNC there if you want real power-loss durability.
+        // On macOS `std` issues F_FULLFSYNC, so this reaches the platters
+        // there too, not just the drive's cache.
         file.sync_data()?;
         fail_point!("wal.after_fsync");
         Ok(())
@@ -976,7 +979,7 @@ fn commit_batch<A: Apply>(
         // If even that fails, nothing about the file's tail can be promised:
         // poison the log (the Postgres answer to fsync failure) so every later
         // write is refused until a reopen recovers from what's really on disk.
-        match file.set_len(start).and_then(|()| file.sync_data()) {
+        match crate::osfs::truncate_log(file, path, start).and_then(|()| file.sync_data()) {
             Ok(()) => *next_lsn = batch_start_lsn,
             Err(rollback) => {
                 let _ = poison.set(Poison {
@@ -1081,13 +1084,13 @@ fn truncate_wal(file: &mut File, path: &Path, up_to: u64) -> io::Result<()> {
         tf.sync_all()?;
     }
     fail_point!("wal.truncate.before_rename");
-    std::fs::rename(&tmp, path)?;
+    crate::osfs::rename(&tmp, path)?;
     // The rename must be durable before anything is appended to the new file:
     // if a power cut lost it, the directory would still name the OLD log, and
     // every write acknowledged into the new one would be gone
     // (`tests/sync_order.rs`).
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        File::open(dir)?.sync_all()?;
+        crate::osfs::sync_dir(dir)?;
     }
 
     // The old fd points at the now-unlinked inode; reopen on the new file.

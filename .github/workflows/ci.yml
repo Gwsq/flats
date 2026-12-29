@@ -188,6 +188,115 @@ jobs:
       - name: Build the jar and test it
         run: sdk/java/build_jar.sh
 
+  # ── Windows-style compaction, on Linux ─────────────────────────────────────
+  # Windows can't rename a directory in use, so compaction commits by a pointer
+  # file there (src/engine/compact.rs). FLATS_POINTER_FLIP makes the test build
+  # do the same here, under the whole suite, the fault points and SIGKILL.
+  #
+  # The skipped tests look for the files of a just-compacted collection where a
+  # rename puts them; tests/pointer_flip.rs has the counterpart of each.
+  pointer-flip:
+    name: test (pointer compaction)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      FLATS_POINTER_FLIP: 1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: >
+          cargo test --locked --
+          --skip a_crash_between_the_renames_rolls_back_and_replays
+          --skip a_damaged_store_in_a_compacted_collection_refuses_even_with_a_full_log
+          --skip salvage_of_a_compacted_collection_never_misplaces_rows
+      - name: Crash at every step
+        run: cargo test --release --locked --features failpoints --test failpoints
+
+  # ── macOS and Windows ──────────────────────────────────────────────────────
+  # The engine, the fault points and every SDK. Skipped, and why:
+  #   - three tests on Windows, as in `pointer-flip` above;
+  #   - the C smoke test and the Java jar-contents test name Linux's library
+  #     file. macOS runs the C program in a step of its own, and every Java
+  #     test loads the library out of the jar anyway;
+  #   - one asyncio test on Windows counts 5 ms ticks; a tick there is 15.6 ms.
+  desktop:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS (arm64), os: macos-latest }
+          - { name: macOS (x86_64), os: macos-15-intel }
+          - { name: Windows (x86_64), os: windows-latest }
+    defaults:
+      run:
+        shell: bash
+    env:
+      RENAME_ONLY: >-
+        ${{ startsWith(matrix.os, 'windows') && '--skip a_crash_between_the_renames_rolls_back_and_replays --skip a_damaged_store_in_a_compacted_collection_refuses_even_with_a_full_log --skip salvage_of_a_compacted_collection_never_misplaces_rows' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --locked -- $RENAME_ONLY
+      - name: Crash at every step
+        run: cargo test --release --locked --features failpoints --test failpoints
+      - name: C ABI
+        run: cargo test -p flats-c --locked -- --skip a_c_program_builds_against_the_header_and_runs
+      - name: Build the shared libraries
+        run: cargo build --release -p flats-c -p flats-node --locked
+      - name: C program (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cc -std=c99 -Wall -Wextra -Werror -o smoke sdk/c/tests/smoke.c -I sdk/c/include \
+            -L target/release -lflats_c -Wl,-rpath,"$PWD/target/release"
+          work=$(mktemp -d)
+          ./smoke "$work/db" "$work/backup"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Python
+        run: |
+          python - <<'EOF'
+          import sys, unittest
+          sys.path.insert(0, "sdk/python")
+          skip = {"test_the_event_loop_keeps_turning"} if sys.platform == "win32" else set()
+          def tests(suite):
+              for t in suite:
+                  if isinstance(t, unittest.TestSuite):
+                      yield from tests(t)
+                  elif t.id().rsplit(".", 1)[-1] not in skip:
+                      yield t
+          found = unittest.defaultTestLoader.discover("sdk/python/tests", top_level_dir="sdk/python")
+          result = unittest.TextTestRunner().run(unittest.TestSuite(tests(found)))
+          sys.exit(not (result.wasSuccessful() and result.testsRun))
+          EOF
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Node.js
+        run: node --test sdk/node/test/
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+      - name: Java
+        run: mvn -B -q -f sdk/java/pom.xml package '-Dtest=!DatabaseTest#theJarCarriesTheNativeLibrary'
+
   # ── Sanitizers: AddressSanitizer over the unsafe-heavy suites ─────────────
   sanitizers:
     name: AddressSanitizer

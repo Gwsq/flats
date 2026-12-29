@@ -61,6 +61,33 @@
 //! global truncation minimum, so the log still holds every record above it,
 //! each naming an old ordinal — exactly what replay onto the old generation
 //! needs. The gate guaranteed nothing was logged after the flip.
+//!
+//! # Where an open directory cannot be renamed (Windows)
+//!
+//! Windows refuses to rename a directory while a file in it is open or
+//! mapped, and both generations are, for as long as the database is. So there
+//! (`osfs::can_rename_open_dirs`) nothing moves until the next open:
+//!
+//!   * the copy is built in `collection-{id}.gen-{n}`, one past the current n;
+//!   * the COMMIT POINT is the atomic replacement of a small file,
+//!     `collection-{id}.current`, that names n. [`home_dir`] follows it;
+//!   * the replaced directory is deleted once the old generation is freed. If
+//!     a query still holds it, a later compaction or the next open does it.
+//!
+//! [`settle`] then moves generation n to `collection-{id}` and deletes the
+//! pointer, so a database just opened looks the same whichever way it was
+//! compacted. Every system understands the pointer, so a database can be
+//! copied off Windows at any moment.
+//!
+//! | on disk                           | meaning                    | action                          |
+//! |-----------------------------------|----------------------------|---------------------------------|
+//! | `.gen-{n}`, no pointer to it      | crashed before the commit  | delete it                       |
+//! | pointer to n, `.gen-{n}`          | committed                  | replace canonical, drop pointer |
+//! | pointer to n, no `.gen-{n}`, canonical | crashed while settling, after the rename | drop the pointer |
+//!
+//! Everything else (the gate, the catch-up, the LSN stamp, the floors) is the
+//! same, and so is the argument for recovery: until the pointer lands the old
+//! generation is the collection, and the log still holds all it needs.
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -81,6 +108,7 @@ use crate::error::{Error, Result};
 use crate::metadata::common::{ColumnId, Ordinal, Row};
 use crate::metadata::index::LiveSet;
 use crate::metadata::tuples::RowGet;
+use crate::osfs::sync_dir;
 use crate::wal::wal::{Lsn, WalHandle};
 
 /// When the background compactor rebuilds a collection on its own.
@@ -276,8 +304,133 @@ pub(super) fn retired_dir(dir: &Path, id: u32) -> PathBuf {
     dir.join(format!("collection-{id}.old"))
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    fs::File::open(dir)?.sync_all()
+/// The file that names the current generation, where a flip cannot rename.
+fn pointer_name(id: u32) -> String {
+    format!("collection-{id}.current")
+}
+
+/// The collection a pointer file belongs to; `None` for any other name.
+/// Covers its `.tmp`, which a crash can leave.
+pub(super) fn pointer_id(name: &str) -> Option<u32> {
+    let name = name.strip_suffix(".tmp").unwrap_or(name);
+    name.strip_prefix("collection-")?
+        .strip_suffix(".current")?
+        .parse()
+        .ok()
+}
+
+const POINTER_MAGIC: &[u8; 4] = b"FGEN";
+const POINTER_VERSION: u32 = 1;
+/// magic, version, generation, CRC-32 of those; little-endian.
+const POINTER_BYTES: usize = 20;
+
+/// The generation `collection-{id}.current` names; `None` when there is no
+/// such file, which means the canonical directory is the collection.
+fn read_pointer(dir: &Path, id: u32) -> Result<Option<u64>> {
+    let bytes = match fs::read(dir.join(pointer_name(id))) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    // Replaced atomically, so damage is damage and not a torn write. Guessing
+    // could open a generation that was replaced long ago: refuse.
+    let corrupt = |what: &str| Error::CorruptSnapshot(format!("{}: {what}", pointer_name(id)));
+    let Ok(bytes) = <[u8; POINTER_BYTES]>::try_from(bytes.as_slice()) else {
+        return Err(corrupt("wrong length"));
+    };
+    let [m0, m1, m2, m3, v0, v1, v2, v3, generation @ .., c0, c1, c2, c3] = bytes;
+    if u32::from_le_bytes([c0, c1, c2, c3]) != crate::metadata::crc32(&bytes[..POINTER_BYTES - 4]) {
+        return Err(corrupt("crc mismatch"));
+    }
+    if [m0, m1, m2, m3] != *POINTER_MAGIC {
+        return Err(corrupt("bad magic"));
+    }
+    let version = u32::from_le_bytes([v0, v1, v2, v3]);
+    if version != POINTER_VERSION {
+        return Err(corrupt(&format!("unsupported version {version}")));
+    }
+    Ok(Some(u64::from_le_bytes(generation)))
+}
+
+/// Make generation `n` the current one, atomically and durably.
+fn write_pointer(dir: &Path, id: u32, n: u64) -> Result<()> {
+    let mut bytes = Vec::with_capacity(POINTER_BYTES);
+    bytes.extend_from_slice(POINTER_MAGIC);
+    bytes.extend_from_slice(&POINTER_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&n.to_le_bytes());
+    let crc = crate::metadata::crc32(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    let name = pointer_name(id);
+    crate::metadata::write_snapshot_atomic(dir, &format!("{name}.tmp"), &name, &bytes)
+}
+
+/// Delete the pointer file and any half-written one. Missing is fine. The
+/// caller syncs `dir`.
+pub(super) fn remove_pointer(dir: &Path, id: u32) -> io::Result<()> {
+    let name = pointer_name(id);
+    for path in [dir.join(format!("{name}.tmp")), dir.join(name)] {
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn generation_dir(dir: &Path, id: u32, n: u64) -> PathBuf {
+    dir.join(format!("collection-{id}.gen-{n}"))
+}
+
+/// Every `collection-{id}.gen-{n}` directory in `dir`, with its n.
+pub(super) fn generation_dirs(dir: &Path, id: u32) -> io::Result<Vec<(u64, PathBuf)>> {
+    let prefix = format!("collection-{id}.gen-");
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(n) = entry
+            .file_name()
+            .to_string_lossy()
+            .strip_prefix(&prefix)
+            .and_then(|n| n.parse().ok())
+        {
+            found.push((n, entry.path()));
+        }
+    }
+    Ok(found)
+}
+
+/// The directory that is collection `id` right now: the canonical one, unless
+/// a pointer names a generation.
+pub(super) fn home_dir(dir: &Path, id: u32) -> Result<PathBuf> {
+    Ok(match read_pointer(dir, id)? {
+        Some(n) => generation_dir(dir, id, n),
+        None => collection_dir(dir, id),
+    })
+}
+
+/// Where the next compaction of `id` builds its copy. The answer changes only
+/// when a flip commits, and there is one compaction at a time.
+fn build_dir(dir: &Path, id: u32) -> Result<PathBuf> {
+    if crate::osfs::can_rename_open_dirs() {
+        return Ok(staging_dir(dir, id));
+    }
+    let n = read_pointer(dir, id)?.unwrap_or(0) + 1;
+    Ok(generation_dir(dir, id, n))
+}
+
+/// Best effort: delete every directory of `id` a pointer flip has replaced.
+fn sweep_replaced(dir: &Path, id: u32) {
+    // No pointer means the canonical directory is the collection; there is
+    // nothing to sweep, and an unreadable pointer is no reason to guess.
+    let Ok(Some(current)) = read_pointer(dir, id) else {
+        return;
+    };
+    let _ = fs::remove_dir_all(collection_dir(dir, id));
+    for (n, path) in generation_dirs(dir, id).unwrap_or_default() {
+        if n != current {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
 }
 
 /// Resolve whatever an interrupted compaction left behind, before the
@@ -287,11 +440,14 @@ pub(super) fn settle(dir: &Path, id: u32) -> Result<()> {
     let live = collection_dir(dir, id);
     let staged = staging_dir(dir, id);
     let retired = retired_dir(dir, id);
-    let mut changed = false;
+    let mut changed = settle_pointer(dir, id)?;
 
-    if !live.exists() && retired.exists() {
+    if read_pointer(dir, id)?.is_some() {
+        // Still held open by a handle that outlived its database (Windows):
+        // the collection stays where the pointer says.
+    } else if !live.exists() && retired.exists() {
         // Crashed between the two renames: put the old generation back.
-        fs::rename(&retired, &live)?;
+        crate::osfs::rename(&retired, &live)?;
         changed = true;
     } else if !live.exists() && staged.exists() {
         // The protocol renames the canonical directory away before the staged
@@ -302,17 +458,64 @@ pub(super) fn settle(dir: &Path, id: u32) -> Result<()> {
         )));
     }
     if staged.exists() {
-        fs::remove_dir_all(&staged)?;
+        crate::osfs::remove_dir_all(&staged)?;
         changed = true;
     }
     if retired.exists() {
-        fs::remove_dir_all(&retired)?;
+        crate::osfs::remove_dir_all(&retired)?;
         changed = true;
     }
     if changed {
         sync_dir(dir)?;
     }
     Ok(())
+}
+
+/// The part of [`settle`] for a database compacted by pointer: finish moving
+/// the current generation to the canonical directory, and delete the others.
+/// Returns whether anything changed; the caller syncs `dir`.
+fn settle_pointer(dir: &Path, id: u32) -> Result<bool> {
+    let current = read_pointer(dir, id)?;
+    let live = collection_dir(dir, id);
+    let mut changed = false;
+    if let Some(n) = current {
+        let home = generation_dir(dir, id, n);
+        if home.exists() {
+            // The pointer makes the canonical directory garbage, so deleting
+            // it is safe to repeat after a crash, right up to the rename.
+            let moved = if live.exists() {
+                crate::osfs::remove_dir_all(&live)
+            } else {
+                Ok(())
+            }
+            .and_then(|()| crate::osfs::rename(&home, &live));
+            if let Err(e) = moved {
+                if crate::osfs::can_rename_open_dirs() {
+                    return Err(e.into());
+                }
+                // Something still holds a file open: a reader that outlived
+                // the last `Db`. The pointer is still right, so use it.
+                return Ok(false);
+            }
+        } else if !live.exists() {
+            return Err(Error::CorruptSnapshot(format!(
+                "collection-{id}: its current generation {n} is missing"
+            )));
+        }
+        // The move must be durable before the pointer goes: the canonical
+        // name has to mean the new generation by the time nothing says so.
+        sync_dir(dir)?;
+        remove_pointer(dir, id)?;
+        // And that before anything else: the next compaction reuses n, and a
+        // pointer that came back would vouch for its unfinished copy.
+        sync_dir(dir)?;
+        changed = true;
+    }
+    for (_, path) in generation_dirs(dir, id)? {
+        crate::osfs::remove_dir_all(&path)?;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 // ---------------------------------------------------------------------------
@@ -370,9 +573,9 @@ fn build(
     live_x: &LiveSet,
     stop: &AtomicBool,
 ) -> Result<(CollectionWriters, Collection)> {
-    let staged = staging_dir(dir, src.config.id);
+    let staged = build_dir(dir, src.config.id)?;
     if staged.exists() {
-        fs::remove_dir_all(&staged)?;
+        crate::osfs::remove_dir_all(&staged)?;
     }
     let (mut writers, readers, _watermark) = open_collection_in(&staged, &src.config)?;
     let columns = scalar_columns(&src.config);
@@ -457,12 +660,17 @@ impl IndexApplier {
         } = flip;
         // Up to the commit point nothing the database depends on has changed;
         // a failure just throws the staged copy away.
-        if let Err(e) = self.stage(id, &live_x, &mut writers) {
+        let staged = build_dir(&self.dir, id).map_err(to_io)?;
+        if let Err(e) = self.stage(id, &live_x, &mut writers, &staged) {
             drop(writers);
-            let _ = fs::remove_dir_all(staging_dir(&self.dir, id));
+            let _ = fs::remove_dir_all(&staged);
             return Err(e);
         }
-        self.swap_dirs(id, crash)?;
+        if crate::osfs::can_rename_open_dirs() {
+            self.swap_dirs(id, crash)?;
+        } else {
+            self.swap_pointer(id, &staged, crash)?;
+        }
         let retired = self.install(id, writers, collection);
         // The compactor is blocked on this job's ack, so it is there to
         // receive; if it is somehow gone, freeing here is merely slower.
@@ -483,6 +691,7 @@ impl IndexApplier {
         id: u32,
         live_x: &LiveSet,
         staged: &mut CollectionWriters,
+        staged_dir: &Path,
     ) -> io::Result<()> {
         let current = catalog_snapshot(&self.catalog)
             .get(&id)
@@ -515,7 +724,7 @@ impl IndexApplier {
         staged.meta.advance_applied_lsn(Lsn(lsn));
         staged.tuple.advance_applied_lsn(Lsn(lsn));
         staged.checkpoint()?;
-        sync_dir(&staging_dir(&self.dir, id))
+        sync_dir(staged_dir)
     }
 
     /// The two renames. After the second one returns, the collection
@@ -569,7 +778,43 @@ impl IndexApplier {
         Ok(())
     }
 
-    /// After the renames: swap the copy's writers in and publish its readers. The old
+    /// The commit where a directory in use cannot be renamed: point the
+    /// collection at the copy. After the pointer lands, the collection IS the
+    /// new generation on disk.
+    ///
+    /// `crash` stops before the commit, as a crash there would.
+    fn swap_pointer(&mut self, id: u32, staged: &Path, crash: bool) -> io::Result<()> {
+        fail_point!("compact.before_flip");
+        if crash {
+            let e = io::Error::other("injected crash before the pointer flip");
+            self.halt(id, "test fault point", &e);
+            return Err(e);
+        }
+        let before = read_pointer(&self.dir, id).map_err(to_io)?;
+        // The copy's own directory entry must be durable before anything
+        // durable names it.
+        sync_dir(&self.dir)?;
+        let next = before.unwrap_or(0) + 1;
+        if let Err(e) = write_pointer(&self.dir, id, next).map_err(to_io) {
+            // It can fail before the replacement or after it. Only a pointer
+            // that provably did not move leaves the old generation in charge.
+            if matches!(read_pointer(&self.dir, id), Ok(now) if now == before) {
+                let _ = fs::remove_dir_all(staged);
+            } else {
+                self.halt(id, "could not make the compacted collection durable", &e);
+            }
+            return Err(e);
+        }
+        // COMMITTED.
+        #[cfg(feature = "failpoints")]
+        if let Err(e) = crate::failpoint::hit("compact.between_renames") {
+            self.halt(id, "failpoint", &e);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// After the commit: swap the copy's writers in and publish its readers. The old
     /// generation's handles stay alive in whatever queries still hold them;
     /// this thread's are returned, for the compactor to free.
     fn install(
@@ -580,9 +825,12 @@ impl IndexApplier {
     ) -> Retired {
         // The stores were built in the staging directory, which is now the
         // collection's; their next checkpoint must land there.
-        let live = collection_dir(&self.dir, id);
-        writers.meta.relocate(&live);
-        writers.tuple.relocate(&live);
+        // (A pointer flip leaves them where they were built.)
+        if crate::osfs::can_rename_open_dirs() {
+            let live = collection_dir(&self.dir, id);
+            writers.meta.relocate(&live);
+            writers.tuple.relocate(&live);
+        }
         // The catch-up changed liveness after the handle was minted.
         writers.live.bump();
         collection
@@ -664,7 +912,9 @@ impl Shared {
         let (writers, collection) = match build(&self.dir, &coll, &live_x, &self.stop) {
             Ok(built) => built,
             Err(e) => {
-                let _ = fs::remove_dir_all(staging_dir(&self.dir, id));
+                if let Ok(staged) = build_dir(&self.dir, id) {
+                    let _ = fs::remove_dir_all(staged);
+                }
                 return Err(e);
             }
         };
@@ -685,6 +935,9 @@ impl Shared {
         // Writes are flowing again; only now free the old generation.
         drop(retired.try_iter().collect::<Vec<_>>());
         flipped?;
+        if !crate::osfs::can_rename_open_dirs() {
+            sweep_replaced(&self.dir, id);
+        }
         Ok(true)
     }
 

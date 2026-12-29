@@ -17,7 +17,8 @@ a server: open a directory and query it from the same process. CPU only.
   its insert returns.
 - **Concurrent reads.** One writer, lock-free parallel readers, per-statement
   snapshots. Deleted rows are reclaimed by background compaction.
-- **Linux, x86_64 and aarch64** for v1.
+- **Linux, x86_64 and aarch64.** macOS and Windows (10 version 1809 or later,
+  on NTFS) are experimental.
 
 ## Documentation
 

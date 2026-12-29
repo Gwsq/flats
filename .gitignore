@@ -4,6 +4,8 @@ __pycache__/
 # SDK build products copied next to their wrappers
 /sdk/node/flats.node
 /sdk/python/flats/libflats_c.so
+/sdk/python/flats/libflats_c.dylib
+/sdk/python/flats/flats_c.dll
 
 # Packaging outputs
 sdk/node/prebuilds/

@@ -108,9 +108,9 @@ pub(crate) fn write_snapshot_atomic(
         f.sync_all()?;
     }
     fail_point!("snapshot.before_rename");
-    std::fs::rename(&tmp, dir.join(snap_name))?;
+    crate::osfs::rename(&tmp, &dir.join(snap_name))?;
     // The rename is a directory-entry mutation; fsync the dir or it can
     // evaporate on crash.
-    std::fs::File::open(dir)?.sync_all()?;
+    crate::osfs::sync_dir(dir)?;
     Ok(())
 }

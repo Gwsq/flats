@@ -8,5 +8,10 @@ root=$(cd "$here/../.." && pwd)
 cargo build --release -p flats-node --manifest-path "$root/Cargo.toml"
 target=$(node -p 'process.platform + "-" + process.arch')
 mkdir -p "$here/prebuilds/$target"
-cp "$root/target/release/libflats_node.so" "$here/prebuilds/$target/flats.node"
+case "$target" in
+  darwin-*) lib=libflats_node.dylib ;;
+  win32-*) lib=flats_node.dll ;;
+  *) lib=libflats_node.so ;;
+esac
+cp "$root/target/release/$lib" "$here/prebuilds/$target/flats.node"
 echo "prebuilds/$target/flats.node"

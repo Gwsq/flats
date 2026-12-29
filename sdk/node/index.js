@@ -22,6 +22,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
+// What cargo calls the addon on this system.
+const LIBRARY =
+  { darwin: 'libflats_node.dylib', win32: 'flats_node.dll' }[process.platform] ?? 'libflats_node.so';
+
 function locate() {
   if (process.env.FLATS_NODE_ADDON) return [process.env.FLATS_NODE_ADDON];
   const root = path.resolve(__dirname, '..', '..');
@@ -29,8 +33,8 @@ function locate() {
     path.join(__dirname, 'flats.node'),
     // A published package carries one prebuilt addon per platform.
     path.join(__dirname, 'prebuilds', `${process.platform}-${process.arch}`, 'flats.node'),
-    path.join(root, 'target', 'release', 'libflats_node.so'),
-    path.join(root, 'target', 'debug', 'libflats_node.so'),
+    path.join(root, 'target', 'release', LIBRARY),
+    path.join(root, 'target', 'debug', LIBRARY),
   ];
 }
 
