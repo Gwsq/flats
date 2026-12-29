@@ -382,7 +382,8 @@ persisted config exactly (`CollectionConfigMismatch` otherwise); and
 **The catalog is the one durable thing the WAL does NOT protect.** Registration
 happens at open time, before the WAL thread starts, so there's no acked-but-
 unpersisted window — the atomic rename alone is the guarantee. The consequence:
-a corrupt `catalog.snap` is a **loud error**, never an empty fallback. The
+a corrupt `catalog.snap` is a **loud error**, never an empty fallback, and so is
+a missing one, unless starting over would lose nothing (`needs_its_catalog`). The
 stores may fall back to empty because replay rebuilds them; nothing can rebuild
 the catalog, and an empty fallback would silently hide every collection. This
 asymmetry disappears when CREATE COLLECTION becomes a WAL record (next phase).

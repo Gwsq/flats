@@ -180,7 +180,7 @@ cut the torn tail off the log                          ◄── or later writes
 | missing or damaged snapshot, log still has everything | rebuild from the log |
 | missing or damaged snapshot, log already cut | **refuse to open**; `open_salvage` keeps what the log proves |
 | `catalog.snap` damaged | refuse to open |
-| `catalog.snap` missing | ⚠ opens as an empty database: known bug, see `power_loss/FINDINGS.md` |
+| `catalog.snap` missing | refuse to open, unless the log still holds the whole history (then rebuild) or nothing was ever written |
 
 ---
 

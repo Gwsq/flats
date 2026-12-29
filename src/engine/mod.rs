@@ -1380,6 +1380,11 @@ impl Flusher {
 // collections could be replayed back, but open()-registered ones are not
 // logged anywhere — an empty fallback would silently hide them. Refuse and
 // make the operator decide.
+//
+// A MISSING catalog.snap is refused the same way, unless nothing would be lost
+// by starting over (`needs_its_catalog`). An empty fallback there would do worse
+// than hide the collections: ids would restart at 0, and the next CREATE
+// COLLECTION would delete the files already at that id to make room.
 
 const CATALOG_MAGIC: &[u8; 4] = b"CAT0";
 /// 4 = + `next_id` (DROP COLLECTION: ids are never reused, so the catalog must
@@ -1500,11 +1505,66 @@ fn decode_catalog(bytes: &[u8]) -> Result<LoadedCatalog> {
     })
 }
 
+/// Whether opening `dir`, which has no catalog, as a new database would lose
+/// something. Two crashes leave files without a catalog and lose nothing: a
+/// first open cut short (its collections were never written to), and one
+/// before the first checkpoint, whose log still holds the whole history.
+fn needs_its_catalog(dir: &Path) -> Result<bool> {
+    let mut on_disk = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // Only a compaction writes a pointer, and it stamps its LSN.
+        if compact::pointer_id(&name).is_some() {
+            return Ok(true);
+        }
+        if let Some(id) = collection_id_of_entry(&name) {
+            on_disk.push(id);
+            for file in [METADATA_FILE, TUPLES_FILE] {
+                if was_checkpointed(&entry.path().join(file))? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    let wal = Db::wal_path(dir);
+    if !crate::wal::wal::has_frames(&wal)? {
+        return Ok(false);
+    }
+    // Collections declared to `Db::open` are in no log record, so a directory
+    // the log does not create is one replay could not bring back.
+    Ok(match crate::wal::wal::creates_all_it_uses(&wal)? {
+        Some(created) => on_disk.iter().any(|id| !created.contains(id)),
+        None => true,
+    })
+}
+
+/// Whether the store snapshot at `path` was ever written by a checkpoint: a
+/// collection is created with snapshots stamped LSN 0. One too damaged to say
+/// counts as written.
+fn was_checkpointed(path: &Path) -> Result<bool> {
+    match std::fs::read(path) {
+        // magic, version, then the LSN.
+        Ok(bytes) => Ok(bytes.get(8..16) != Some(&[0u8; 8][..])),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Load the persisted registry + its watermark. Missing file = fresh database
-/// (empty at 0); corrupt file = Err — see the corruption-policy note above.
+/// (empty at 0), or an error if that would lose data; corrupt
+/// file = Err — see the corruption-policy note above.
 fn load_catalog(dir: &Path) -> Result<LoadedCatalog> {
     match std::fs::read(dir.join(CATALOG_FILE)) {
         Ok(bytes) => decode_catalog(&bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && needs_its_catalog(dir)? => {
+            Err(Error::CorruptSnapshot(format!(
+                "{CATALOG_FILE} (the list of collections) is missing, but the directory \
+                 still holds a database's data. Opening it as a new database would lose \
+                 that data, so nothing was changed. Restore {CATALOG_FILE} or a backup"
+            )))
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(LoadedCatalog {
             registry: Vec::new(),
             last_lsn: 0,
@@ -1728,7 +1788,7 @@ impl Db {
     /// last checkpoint (the ones the log still has) and is fully usable; the
     /// damaged file is kept beside it as `<name>.damaged`, and each salvage is
     /// reported on stderr. Healthy collections open as usual. It does not get
-    /// past a damaged `catalog.snap` (the list of collections, which no log
+    /// past a damaged or missing `catalog.snap` (the list of collections, which no log
     /// can rebuild) or a damaged vector index. Use it for one open, then go
     /// back to [`open`](Db::open): once salvaged, the database is healthy.
     pub fn open_salvage(
