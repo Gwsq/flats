@@ -223,7 +223,11 @@ jobs:
   #   - the C smoke test and the Java jar-contents test name Linux's library
   #     file. macOS runs the C program in a step of its own, and every Java
   #     test loads the library out of the jar anyway;
-  #   - one asyncio test on Windows counts 5 ms ticks; a tick there is 15.6 ms.
+  #   - the syscall-order test on Windows: it needs Linux's strace, and the
+  #     runner has an unrelated program of that name;
+  #   - one asyncio test counts 5 ms ticks, too fine for these runners'
+  #     timers. test_aio_loop.py checks the same with a coarser bar.
+  # Each step runs even if an earlier one failed, so one run reports everything.
   desktop:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -239,8 +243,8 @@ jobs:
       run:
         shell: bash
     env:
-      RENAME_ONLY: >-
-        ${{ startsWith(matrix.os, 'windows') && '--skip a_crash_between_the_renames_rolls_back_and_replays --skip a_damaged_store_in_a_compacted_collection_refuses_even_with_a_full_log --skip salvage_of_a_compacted_collection_never_misplaces_rows' || '' }}
+      SKIP: >-
+        ${{ startsWith(matrix.os, 'windows') && '--skip a_crash_between_the_renames_rolls_back_and_replays --skip a_damaged_store_in_a_compacted_collection_refuses_even_with_a_full_log --skip salvage_of_a_compacted_collection_never_misplaces_rows --skip durability_syscalls_are_ordered_for_power_loss' || '' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install stable toolchain
@@ -252,29 +256,35 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --locked -- $RENAME_ONLY
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast -- $SKIP
       - name: Crash at every step
+        if: ${{ !cancelled() }}
         run: cargo test --release --locked --features failpoints --test failpoints
       - name: C ABI
+        if: ${{ !cancelled() }}
         run: cargo test -p flats-c --locked -- --skip a_c_program_builds_against_the_header_and_runs
       - name: Build the shared libraries
+        if: ${{ !cancelled() }}
         run: cargo build --release -p flats-c -p flats-node --locked
       - name: C program (macOS)
-        if: runner.os == 'macOS'
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: |
           cc -std=c99 -Wall -Wextra -Werror -o smoke sdk/c/tests/smoke.c -I sdk/c/include \
             -L target/release -lflats_c -Wl,-rpath,"$PWD/target/release"
           work=$(mktemp -d)
           ./smoke "$work/db" "$work/backup"
       - uses: actions/setup-python@v5
+        if: ${{ !cancelled() }}
         with:
           python-version: "3.13"
       - name: Python
+        if: ${{ !cancelled() }}
         run: |
           python - <<'EOF'
           import sys, unittest
           sys.path.insert(0, "sdk/python")
-          skip = {"test_the_event_loop_keeps_turning"} if sys.platform == "win32" else set()
+          skip = {"test_the_event_loop_keeps_turning"}
           def tests(suite):
               for t in suite:
                   if isinstance(t, unittest.TestSuite):
@@ -286,15 +296,19 @@ jobs:
           sys.exit(not (result.wasSuccessful() and result.testsRun))
           EOF
       - uses: actions/setup-node@v4
+        if: ${{ !cancelled() }}
         with:
           node-version: 20
       - name: Node.js
+        if: ${{ !cancelled() }}
         run: node --test sdk/node/test/
       - uses: actions/setup-java@v4
+        if: ${{ !cancelled() }}
         with:
           distribution: temurin
           java-version: 25
       - name: Java
+        if: ${{ !cancelled() }}
         run: mvn -B -q -f sdk/java/pom.xml package '-Dtest=!DatabaseTest#theJarCarriesTheNativeLibrary'
 
   # ── Sanitizers: AddressSanitizer over the unsafe-heavy suites ─────────────
