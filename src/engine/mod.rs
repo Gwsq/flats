@@ -318,7 +318,8 @@ const TUPLES_FILE: &str = "tuples.snap";
 /// it name ordinals that no longer exist. Then:
 ///
 /// * by default, refuse with `CorruptSnapshot` naming the collection and the
-///   file. Nothing on disk is touched, so restoring a backup stays possible.
+///   file. No data is deleted, though an interrupted compaction or file
+///   replacement may have been settled first, which moves files.
 /// * through `Db::open_salvage`, reset BOTH metadata stores (they hold liveness
 ///   and values together — keeping one would leave live rows with no values),
 ///   keep a damaged file as `<name>.damaged`, and set the collection's floor
@@ -492,8 +493,8 @@ fn lost_store(
     } else {
         format!(
             "{head}, and the write-ahead log may no longer hold everything it did \
-             (a checkpoint has run since), so opening could lose rows. Nothing was \
-             changed. Restore a backup, or open it \
+             (a checkpoint has run since), so opening could lose rows. No data \
+             was deleted. Restore a backup, or open it \
              once in salvage mode to keep only the rows written since the last \
              checkpoint"
         )
@@ -1583,7 +1584,7 @@ fn load_catalog(dir: &Path) -> Result<LoadedCatalog> {
             Err(Error::CorruptSnapshot(format!(
                 "{CATALOG_FILE} (the list of collections) is missing, but the directory \
                  still holds a database's data. Opening it as a new database would lose \
-                 that data, so nothing was changed. Restore {CATALOG_FILE} or a backup"
+                 that data. No data was deleted. Restore {CATALOG_FILE} or a backup"
             )))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(LoadedCatalog {
@@ -1802,7 +1803,7 @@ impl Db {
     ///
     /// Without this, such a database refuses to open with
     /// [`Error::CorruptSnapshot`] (naming the collection and the file) and
-    /// nothing on disk is touched, so restoring a backup is still possible.
+    /// no data is deleted, so restoring a backup is still possible.
     /// Prefer that. Salvage is for when there is no backup.
     ///
     /// Each damaged collection opens holding only the rows written since its
@@ -1880,7 +1881,7 @@ impl Db {
                 if !salvage {
                     return Err(Error::CorruptSnapshot(format!(
                         "{lost}, and with it any write made since the last checkpoint, so \
-                         nothing was changed. Restore {WAL_FILE} or a backup, or open the \
+                         it was not opened. No data was deleted. Restore {WAL_FILE} or a backup, or open the \
                          database once in salvage mode to keep what was checkpointed"
                     )));
                 }

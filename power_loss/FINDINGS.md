@@ -89,6 +89,9 @@ blames an old build.
 
 ### 5. An error says "Nothing was changed" when something was — low
 
+**Fixed:** the messages and docs now say "No data was deleted", which is what a
+refusal guarantees. Tests: `tests/refusal_message.rs`.
+
 `tuples.snap is missing … Nothing was changed`, but open had already moved
 `collection-0.gen-17` to `collection-0`. Harmless, but wrong.
 
