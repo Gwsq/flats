@@ -1808,9 +1808,9 @@ impl Db {
     /// Each damaged collection opens holding only the rows written since its
     /// last checkpoint (the ones the log still has) and is fully usable; the
     /// damaged file is kept beside it as `<name>.damaged`, and each salvage is
-    /// reported on stderr. Healthy collections open as usual. A missing
-    /// `wal.log` is replaced by an empty one, giving up the writes made since
-    /// the last checkpoint. It does not get
+    /// reported on stderr. Healthy collections open as usual. A `wal.log`
+    /// that is missing, or has lost its header, is replaced by an empty one,
+    /// giving up the writes made since the last checkpoint. It does not get
     /// past a damaged or missing `catalog.snap` (the list of collections, which no log
     /// can rebuild) or a damaged vector index. Use it for one open, then go
     /// back to [`open`](Db::open): once salvaged, the database is healthy.
@@ -1862,12 +1862,21 @@ impl Db {
         // with it every write acknowledged since the last checkpoint. Nothing
         // on disk can say whether there were any: refuse. Salvage goes on with
         // what the stores hold.
+        //
+        // A log without its first bytes is the same loss: where the records
+        // start, and which build wrote them, is no longer known.
         let wal_path = Self::wal_path(dir);
-        if !wal_path.exists() {
+        let damaged = wal_path.exists() && crate::wal::wal::header_is_lost(&wal_path)?;
+        if damaged || !wal_path.exists() {
             // Builds before catalog v5 registered a collection before making its
             // files, so there a listed one with none was never written to.
-            if next_id > 0 && (files_first || !collection_dirs(dir)?.is_empty()) {
-                let lost = format!("{WAL_FILE} (the write-ahead log) is missing");
+            if damaged || (next_id > 0 && (files_first || !collection_dirs(dir)?.is_empty())) {
+                let what = if damaged {
+                    "is damaged: it does not start with the FWAL header"
+                } else {
+                    "is missing"
+                };
+                let lost = format!("{WAL_FILE} (the write-ahead log) {what}");
                 if !salvage {
                     return Err(Error::CorruptSnapshot(format!(
                         "{lost}, and with it any write made since the last checkpoint, so \
@@ -1878,6 +1887,9 @@ impl Db {
                 crate::diagnostics::warn(&format!(
                     "salvage: {lost}; opened with only what was checkpointed"
                 ));
+            }
+            if damaged {
+                crate::osfs::rename(&wal_path, &dir.join(format!("{WAL_FILE}.damaged")))?;
             }
             crate::wal::wal::create(&wal_path)?;
         }

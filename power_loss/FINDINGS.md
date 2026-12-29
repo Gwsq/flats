@@ -69,6 +69,13 @@ causes issue 1 (catalog), or a refusal to open (`tuples.snap is missing`).
 
 ### 4. A log whose first page never landed can't be opened — medium, seen on Windows
 
+**Fixed:** the cause is NTFS keeping a tiny file inside its own metadata and moving
+it as it grows. The log is now moved out when it is made, before it holds
+anything. A log whose header is lost anyway is refused with a message that says
+so, and salvage sets it aside as `wal.log.damaged`. It is not taken for empty,
+because the stores can't prove that it was: an acknowledged write may be in the
+log only. Tests: `tests/log_header.rs`.
+
 The log's size survives but its first page doesn't, so the header is zeros or old
 bytes, and open refuses: `wal has no FWAL header`. In the cases seen, the log held
 only the one unacknowledged write, so refusing protected nothing. The message also

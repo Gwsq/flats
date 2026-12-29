@@ -647,17 +647,13 @@ impl Wal {
 
         // 2. Open the log for appending. We keep the File for fsync; the batched
         //    frames are buffered in memory and written in one shot per batch.
-        let existed = path.exists();
+        if !path.exists() {
+            create(&path)?;
+        }
         let mut file = OpenOptions::new()
             .read(true)
-            .create(!existed)
             .append(true) // appends only (implies write); truncation is in-thread
             .open(&path)?;
-        // A NEW log's directory entry must be durable before the first write
-        // is acknowledged into it, or a power cut can take the file away.
-        if !existed && let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            crate::osfs::sync_dir(dir)?;
-        }
 
         // Cut off whatever a crash left past the last valid frame BEFORE the
         // first append. Recovery stops at that tear and always will, so a frame
@@ -1093,7 +1089,7 @@ fn truncate_wal(file: &mut File, path: &Path, up_to: u64) -> io::Result<()> {
             .create(true)
             .truncate(true)
             .open(&tmp)?;
-        tf.write_all(&wal_header())?; // the rewritten log keeps its header
+        crate::osfs::start_file(&mut tf, &wal_header())?; // the rewritten log keeps its header
         tf.write_all(&kept)?;
         tf.sync_all()?;
     }
@@ -1180,6 +1176,14 @@ fn recover<A: Apply>(
         }
         Err(e) => return Err(e),
     };
+    if is_unwritten(path)? {
+        // Created, then crashed before even the header landed. Nothing was
+        // ever acked from it; treat as fresh (start() stamps the header).
+        return Ok(Recovered {
+            next_lsn: resume_floor,
+            valid_len: Some(0),
+        });
+    }
     let mut reader = BufReader::new(file);
 
     // File header first. Refusing here must be LOUD: without the check, an
@@ -1187,15 +1191,7 @@ fn recover<A: Apply>(
     // silently stop early — worse than an error.
     let mut file_header = [0u8; WAL_HEADER_BYTES];
     match read_exact_or_eof(&mut reader, &mut file_header)? {
-        // Zero bytes: created-then-crashed before the header landed. Nothing
-        // was ever acked from it; treat as fresh (start() stamps the header).
-        ReadOutcome::Eof => {
-            return Ok(Recovered {
-                next_lsn: resume_floor,
-                valid_len: None,
-            });
-        }
-        ReadOutcome::Torn => {
+        ReadOutcome::Eof | ReadOutcome::Torn => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "wal file shorter than its header and not empty — not a flats v2 WAL",
@@ -1296,19 +1292,37 @@ pub(crate) fn is_whole(path: &Path) -> io::Result<bool> {
         ReadOutcome::Full if header.starts_with(WAL_MAGIC) => le_u32(&header, 4),
         _ => return Ok(false),
     };
-    let mut end = WAL_HEADER_BYTES as u64;
-    walk(path, |_, payload| {
-        end += (HEADER_BYTES + payload.len()) as u64;
-        Ok(())
-    })?;
+    let end = walk(path, |_, _| Ok(()))?;
     Ok((WAL_MIN_VERSION..=WAL_VERSION).contains(&version) && end == file.metadata()?.len())
 }
 
-/// Make a new, empty log at `path`, durable under its name on return.
+/// Whether the log at `path` lost its beginning: there is something in it, but
+/// not the magic every log starts with. A bare header that is all zeros is not
+/// that: the file was made and nothing was ever written after it.
+pub(crate) fn header_is_lost(path: &Path) -> io::Result<bool> {
+    let mut magic = [0u8; 4];
+    match read_exact_or_eof(&mut File::open(path)?, &mut magic)? {
+        ReadOutcome::Eof => Ok(false),
+        ReadOutcome::Full if &magic == WAL_MAGIC => Ok(false),
+        _ => Ok(!is_unwritten(path)?),
+    }
+}
+
+/// No longer than a header, and all zeros.
+fn is_unwritten(path: &Path) -> io::Result<bool> {
+    Ok(std::fs::metadata(path)?.len() <= WAL_HEADER_BYTES as u64
+        && std::fs::read(path)?.iter().all(|b| *b == 0))
+}
+
+/// Make a new, empty log at `path`, complete and durable before it gets that
+/// name.
 pub(crate) fn create(path: &Path) -> io::Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(&wal_header())?;
+    let tmp = path.with_file_name(TMP_FILE);
+    let mut file = File::create(&tmp)?;
+    crate::osfs::start_file(&mut file, &wal_header())?;
     file.sync_all()?;
+    drop(file);
+    crate::osfs::rename(&tmp, path)?;
     match path.parent().filter(|d| !d.as_os_str().is_empty()) {
         Some(dir) => crate::osfs::sync_dir(dir),
         None => Ok(()),
@@ -1364,40 +1378,42 @@ pub(crate) fn creates_all_it_uses(path: &Path) -> io::Result<Option<HashSet<u32>
 }
 
 /// Call `f` with the LSN and payload of every valid frame of the log at
-/// `path`, stopping where recovery would. No file means no frames. The file
-/// header is not checked: recovery does that.
-fn walk(path: &Path, mut f: impl FnMut(u64, &[u8]) -> io::Result<()>) -> io::Result<()> {
+/// `path`, stopping where recovery would, and return where that is. No file
+/// means no frames. The file header is not checked: recovery does that.
+fn walk(path: &Path, mut f: impl FnMut(u64, &[u8]) -> io::Result<()>) -> io::Result<u64> {
+    let mut end = WAL_HEADER_BYTES as u64;
     let file = match File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
     };
     let mut reader = BufReader::new(file);
     let mut file_header = [0u8; WAL_HEADER_BYTES];
     if !matches!(read_exact_or_eof(&mut reader, &mut file_header)?, ReadOutcome::Full) {
-        return Ok(());
+        return Ok(end);
     }
     loop {
         let mut header = [0u8; HEADER_BYTES];
         if !matches!(read_exact_or_eof(&mut reader, &mut header)?, ReadOutcome::Full) {
-            return Ok(());
+            return Ok(end);
         }
         let len = le_u32(&header, 0) as usize;
         let crc = le_u32(&header, 4);
         let lsn = le_u64(&header, 8);
         if len > MAX_FRAME_BYTES {
-            return Ok(());
+            return Ok(end);
         }
         let mut payload = vec![0u8; len];
         if !matches!(read_exact_or_eof(&mut reader, &mut payload)?, ReadOutcome::Full) {
-            return Ok(());
+            return Ok(end);
         }
         let mut crc_input = Vec::with_capacity(LSN_BYTES + len);
         crc_input.extend_from_slice(&lsn.to_le_bytes());
         crc_input.extend_from_slice(&payload);
         if crc32(&crc_input) != crc {
-            return Ok(());
+            return Ok(end);
         }
+        end += (HEADER_BYTES + len) as u64;
         f(lsn, &payload)?;
     }
 }

@@ -77,6 +77,9 @@ follow [docs/versioning.md](docs/versioning.md).
     `Db::open_salvage` keeps what was checkpointed;
   - on Windows, a power cut while a file was being replaced could leave only
     its complete `.tmp`, which was ignored; open now finishes the replacement;
+  - on Windows, a power cut while a small log was growing could take its header
+    with it, after which the database would not open; the log no longer moves as
+    it grows, and `Db::open_salvage` gets past one that has lost its header;
   - a crash between a checkpoint's two metadata snapshots could open with
     rows whose values were missing (the metadata index is now checkpointed
     last);
