@@ -176,7 +176,8 @@ cut the torn tail off the log                          ◄── or later writes
 |---|---|
 | half-written last log record | dropped; it was never acknowledged |
 | torn vector header | use the other one |
-| leftover `.tmp` | ignored |
+| leftover `.tmp`, real file there | deleted; that replacement never happened |
+| only the `.tmp` left (NTFS can do this) | if complete, finish the rename |
 | missing or damaged snapshot, log still has everything | rebuild from the log |
 | missing or damaged snapshot, log already cut | **refuse to open**; `open_salvage` keeps what the log proves |
 | `wal.log` missing | **refuse to open**, since writes after the last checkpoint went with it; `open_salvage` keeps the checkpointed rows |

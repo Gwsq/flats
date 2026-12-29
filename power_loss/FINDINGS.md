@@ -53,6 +53,12 @@ checkpoint are gone, without an error.
 
 ### 3. Replacing a file isn't atomic on NTFS — high, Windows
 
+**Fixed:** open finishes the rename if the `.tmp` is complete, and clears old
+`.tmp` files so that a stale one can never be used. The compaction pointer had the
+same problem, and losing it deleted every copy of the collection; now it is put
+back, or open refuses. Tests: `tests/interrupted_replace.rs`,
+`tests/lost_pointer.rs`.
+
 Every snapshot, the catalog and the shortened log are replaced by a rename over
 the old file. After a cut, NTFS can have removed the old name without adding the
 new one: only `X.tmp` is left, complete and synced. Open ignores it, so this

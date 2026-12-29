@@ -95,6 +95,18 @@ const VERSION: u32 = 2;
 const SNAP_FILE: &str = "metadata.snap";
 const TMP_FILE: &str = "metadata.snap.tmp";
 
+/// See [`crate::metadata::finish_replace`].
+pub(crate) fn finish_replace(dir: &Path) -> std::io::Result<bool> {
+    crate::metadata::finish_replace(dir, TMP_FILE, SNAP_FILE, |tmp| {
+        crate::metadata::snapshot_is_whole(tmp, MAGIC)
+    })
+}
+
+/// See [`crate::metadata::clear_leftover`].
+pub(crate) fn clear_leftover(dir: &Path) -> std::io::Result<()> {
+    crate::metadata::clear_leftover(dir, TMP_FILE, SNAP_FILE)
+}
+
 use crate::metadata::crc32;
 
 // ---------------------------------------------------------------------------
