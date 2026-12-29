@@ -122,7 +122,15 @@ class RowIterator {
   }
 
   _fill() {
-    const [columns, rows] = call(native.cursorNext, this._cursor, this._chunkRows);
+    let columns, rows;
+    try {
+      [columns, rows] = call(native.cursorNext, this._cursor, this._chunkRows);
+    } catch (e) {
+      // `for…of` and spread don't call return() when next() throws. Holding
+      // on would keep the collection's files open after db.close().
+      this._release();
+      throw e;
+    }
     this.columns = columns;
     this._buffer = rows;
     this._at = 0;
@@ -442,6 +450,9 @@ class AsyncRowIterator {
           this._buffer = rows;
           this._at = 0;
           if (rows.length === 0) this._release();
+        } catch (e) {
+          this._release(); // as in RowIterator
+          throw e;
         } finally {
           this._pending = null;
         }
