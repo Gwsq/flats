@@ -1,0 +1,94 @@
+name: SDK fuzz
+
+# Random workloads through every SDK (fuzz/sdk_diff.sh): C, Python, Node and
+# Java must all give the C API's answers.
+#
+#   * every pull request: a few workloads;
+#   * nightly, and on demand: four shards on seeds no other night used.
+#
+# The nightly starts after the one in fuzz.yml, so the two don't compete for
+# runners. A failure uploads the workloads and, nightly, opens an issue.
+
+on:
+  pull_request:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: "Workloads per shard"
+        default: "300"
+
+concurrency:
+  group: sdk-fuzz-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  sdks:
+    name: SDK workloads (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[0]' || '[0, 1, 2, 3]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: maven
+          cache-dependency-path: sdk/java/pom.xml
+      - name: Same answers from every SDK
+        env:
+          SEEDS: ${{ github.event_name == 'pull_request' && '10' || github.event.inputs.seeds || '300' }}
+        run: |
+          set -o pipefail
+          export FLATS_SIM_SEED_BASE=$(( (${{ github.run_number }} * 4 + ${{ matrix.shard }}) * 100000 ))
+          echo "seeds from $FLATS_SIM_SEED_BASE"
+          fuzz/sdk_diff.sh "$SEEDS" 400 2>&1 | tee sdk-diff.log
+      - name: upload the workloads
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-workloads-${{ matrix.shard }}
+          path: |
+            sdk-diff.log
+            target/sdk-workloads
+          if-no-files-found: ignore
+
+  report:
+    name: open an issue for nightly failures
+    needs: [sdks]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: File one issue, unless one is open
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Nightly SDK fuzz failed"
+          open=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body "Again: $RUN_URL"
+          else
+            gh issue create --title "$title" --body "$RUN_URL"
+          fi
