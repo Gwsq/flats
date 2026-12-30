@@ -624,13 +624,26 @@ impl Wal {
     /// past every frame it sees. Pass 0 for a fresh/un-checkpointed index.
     pub fn start<A: Apply + Send + 'static>(
         path: impl AsRef<Path>,
+        applier: A,
+        skip_through: u64,
+    ) -> io::Result<Wal> {
+        Self::start_after(path, applier, skip_through, skip_through)
+    }
+
+    /// [`start`](Wal::start), but number new records above `resume_after` too.
+    /// It is the highest LSN any store holds: when the log no longer proves
+    /// how far the numbering got, a reused LSN would make the next recovery
+    /// skip a new record as one that store already has.
+    pub(crate) fn start_after<A: Apply + Send + 'static>(
+        path: impl AsRef<Path>,
         mut applier: A,
         skip_through: u64,
+        resume_after: u64,
     ) -> io::Result<Wal> {
         let path = path.as_ref().to_path_buf();
 
         // 1. Recover: replay the surviving tail. Returns the next LSN to assign.
-        let Recovered { next_lsn, valid_len } = recover(&path, &mut applier, skip_through)?;
+        let Recovered { next_lsn, valid_len } = recover(&path, &mut applier, skip_through, resume_after)?;
 
         // 2. Open the log for appending. We keep the File for fsync; the batched
         //    frames are buffered in memory and written in one shot per batch.
@@ -1133,7 +1146,12 @@ struct Recovered {
 /// on each frame's collection id. Never pass a global `max(last_lsn)` — that
 /// silently drops records for collections that haven't caught up. See
 /// `engine::Db::open`.
-fn recover<A: Apply>(path: &Path, applier: &mut A, skip_through: u64) -> io::Result<Recovered> {
+fn recover<A: Apply>(
+    path: &Path,
+    applier: &mut A,
+    skip_through: u64,
+    resume_after: u64,
+) -> io::Result<Recovered> {
     // The LSN counter must never resume at or below the checkpoint watermark.
     // A checkpoint can truncate the WAL down to EMPTY (everything <= watermark
     // was folded into the index and dropped), so the surviving frames alone
@@ -1142,7 +1160,7 @@ fn recover<A: Apply>(path: &Path, applier: &mut A, skip_through: u64) -> io::Res
     // skip_through and the *following* recovery would skip them as "already
     // durable", silently losing them. So seed the counter past the watermark and
     // only ever ratchet it upward. (skip_through == 0 for a fresh db => 1.)
-    let resume_floor = skip_through + 1;
+    let resume_floor = skip_through.max(resume_after) + 1;
 
     let file = match File::open(path) {
         Ok(f) => f,
@@ -1256,6 +1274,17 @@ fn recover<A: Apply>(path: &Path, applier: &mut A, skip_through: u64) -> io::Res
         next_lsn,
         valid_len: Some(valid_len),
     })
+}
+
+/// Make a new, empty log at `path`, durable under its name on return.
+pub(crate) fn create(path: &Path) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(&wal_header())?;
+    file.sync_all()?;
+    match path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        Some(dir) => crate::osfs::sync_dir(dir),
+        None => Ok(()),
+    }
 }
 
 /// Whether the log at `path` holds anything past its header. Judged by length

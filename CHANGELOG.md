@@ -72,6 +72,9 @@ follow [docs/versioning.md](docs/versioning.md).
 - **Crash safety:**
   - a missing `catalog.snap` opened as an empty database, and the next `CREATE
     COLLECTION` overwrote the old rows; it is now refused;
+  - a missing `wal.log` was replaced by an empty one without a word, losing the
+    writes since the last checkpoint; it is now refused, and
+    `Db::open_salvage` keeps what was checkpointed;
   - a crash between a checkpoint's two metadata snapshots could open with
     rows whose values were missing (the metadata index is now checkpointed
     last);

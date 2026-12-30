@@ -1402,6 +1402,7 @@ const CATALOG_VERSION: u32 = 5;
 const CATALOG_V4: u32 = 4;
 const CATALOG_V3: u32 = 3;
 const CATALOG_FILE: &str = "catalog.snap";
+const WAL_FILE: &str = "wal.log";
 const CATALOG_TMP: &str = "catalog.snap.tmp";
 
 fn encode_catalog(registry: &[CollectionConfig], last_lsn: u64, next_id: u32) -> Result<Vec<u8>> {
@@ -1510,34 +1511,51 @@ fn decode_catalog(bytes: &[u8]) -> Result<LoadedCatalog> {
 /// first open cut short (its collections were never written to), and one
 /// before the first checkpoint, whose log still holds the whole history.
 fn needs_its_catalog(dir: &Path) -> Result<bool> {
-    let mut on_disk = Vec::new();
     for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
         // Only a compaction writes a pointer, and it stamps its LSN.
-        if compact::pointer_id(&name).is_some() {
+        if compact::pointer_id(&entry?.file_name().to_string_lossy()).is_some() {
             return Ok(true);
         }
-        if let Some(id) = collection_id_of_entry(&name) {
-            on_disk.push(id);
-            for file in [METADATA_FILE, TUPLES_FILE] {
-                if was_checkpointed(&entry.path().join(file))? {
-                    return Ok(true);
-                }
+    }
+    let on_disk = collection_dirs(dir)?;
+    for (_, path) in &on_disk {
+        for file in [METADATA_FILE, TUPLES_FILE] {
+            if was_checkpointed(&path.join(file))? {
+                return Ok(true);
             }
         }
     }
     let wal = Db::wal_path(dir);
+    // The log is created before any collection's files are.
+    if !wal.exists() {
+        return Ok(!on_disk.is_empty());
+    }
     if !crate::wal::wal::has_frames(&wal)? {
         return Ok(false);
     }
     // Collections declared to `Db::open` are in no log record, so a directory
     // the log does not create is one replay could not bring back.
     Ok(match crate::wal::wal::creates_all_it_uses(&wal)? {
-        Some(created) => on_disk.iter().any(|id| !created.contains(id)),
+        Some(created) => on_disk.iter().any(|(id, _)| !created.contains(id)),
         None => true,
     })
+}
+
+/// The collection directories in `dir`, compaction copies included. Not the
+/// empty ones: they hold nothing (a cleanup that deletes only files leaves
+/// them), so they are no sign of a lost database.
+fn collection_dirs(dir: &Path) -> io::Result<Vec<(u32, PathBuf)>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(id) = collection_id_of_entry(&entry.file_name().to_string_lossy())
+            && entry.file_type()?.is_dir()
+            && std::fs::read_dir(entry.path())?.next().is_some()
+        {
+            found.push((id, entry.path()));
+        }
+    }
+    Ok(found)
 }
 
 /// Whether the store snapshot at `path` was ever written by a checkpoint: a
@@ -1787,7 +1805,9 @@ impl Db {
     /// Each damaged collection opens holding only the rows written since its
     /// last checkpoint (the ones the log still has) and is fully usable; the
     /// damaged file is kept beside it as `<name>.damaged`, and each salvage is
-    /// reported on stderr. Healthy collections open as usual. It does not get
+    /// reported on stderr. Healthy collections open as usual. A missing
+    /// `wal.log` is replaced by an empty one, giving up the writes made since
+    /// the last checkpoint. It does not get
     /// past a damaged or missing `catalog.snap` (the list of collections, which no log
     /// can rebuild) or a damaged vector index. Use it for one open, then go
     /// back to [`open`](Db::open): once salvaged, the database is healthy.
@@ -1822,6 +1842,31 @@ impl Db {
             files_first,
         } = load_catalog(dir)?;
         let mut dirty = !dir.join(CATALOG_FILE).exists();
+
+        // LOST-LOG POLICY. The log is created before anything a collection
+        // needs, so once there is a collection, no log means it was lost, and
+        // with it every write acknowledged since the last checkpoint. Nothing
+        // on disk can say whether there were any: refuse. Salvage goes on with
+        // what the stores hold.
+        let wal_path = Self::wal_path(dir);
+        if !wal_path.exists() {
+            // Builds before catalog v5 registered a collection before making its
+            // files, so there a listed one with none was never written to.
+            if next_id > 0 && (files_first || !collection_dirs(dir)?.is_empty()) {
+                let lost = format!("{WAL_FILE} (the write-ahead log) is missing");
+                if !salvage {
+                    return Err(Error::CorruptSnapshot(format!(
+                        "{lost}, and with it any write made since the last checkpoint, so \
+                         nothing was changed. Restore {WAL_FILE} or a backup, or open the \
+                         database once in salvage mode to keep what was checkpointed"
+                    )));
+                }
+                crate::diagnostics::warn(&format!(
+                    "salvage: {lost}; opened with only what was checkpointed"
+                ));
+            }
+            crate::wal::wal::create(&wal_path)?;
+        }
         let previously: std::collections::HashSet<u32> = registry.iter().map(|c| c.id).collect();
         for cfg in collections {
             match registry.iter().find(|c| c.id == cfg.id) {
@@ -1903,6 +1948,7 @@ impl Db {
         // collection (see the recovery note below).
         let mut min_watermark = u64::MAX;
         let mut floors: HashMap<u32, u64> = HashMap::with_capacity(registry.len());
+        let mut highest_lsn = cat_lsn;
         for cfg in &registry {
             let (collection_writers, collection, watermark) =
                 open_collection(dir, cfg, salvage, files_first)?;
@@ -1920,6 +1966,10 @@ impl Db {
                 min_watermark = min_watermark.min(watermark);
                 floors.insert(cfg.id, watermark);
             }
+            // The vectors are checkpointed first, so no store is ahead of them.
+            highest_lsn = highest_lsn
+                .max(collection_writers.flat.checkpoint_lsn())
+                .max(floors.get(&cfg.id).copied().unwrap_or(0));
             map.insert(cfg.id, Arc::new(collection));
             writers.insert(cfg.id, collection_writers);
         }
@@ -1957,7 +2007,6 @@ impl Db {
         // 3. Start the WAL; recovery replays the tail into the writers (which the
         //    applier owns). The catalog's readers observe the same inners; a
         //    replayed CreateCollection publishes straight into the shared map.
-        let wal_path = Self::wal_path(dir);
         let epoch = Arc::new(Epoch::new());
         let applier = IndexApplier {
             dir: dir.to_path_buf(),
@@ -1971,7 +2020,7 @@ impl Db {
             halted: None,
             next_id: Arc::clone(&next_id),
         };
-        let wal = Wal::start(&wal_path, applier, skip_through)?;
+        let wal = Wal::start_after(&wal_path, applier, skip_through, highest_lsn)?;
 
         // 4. Seed each ordinal allocator from the post-recovery high-water mark
         //    (read via the reader — recovery has already run on this thread).
@@ -3181,7 +3230,7 @@ impl Db {
     }
 
     fn wal_path(dir: &Path) -> PathBuf {
-        dir.join("wal.log")
+        dir.join(WAL_FILE)
     }
 
     /// Compact `collection` now: rebuild its live rows densely and flip to

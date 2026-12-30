@@ -40,6 +40,10 @@ The next `CREATE COLLECTION` reuses id 0 and overwrites the leftover rows.
 
 ### 2. A missing `wal.log` is not noticed — high, every OS
 
+**Fixed:** the log is now created before any collection, so once there is one, a
+missing log is refused. Salvage opens with what was checkpointed. (No catalog
+change was needed.) Tests: `tests/missing_log.rs`.
+
 Open creates a new log and carries on. Acknowledged writes since the last
 checkpoint are gone, without an error.
 
