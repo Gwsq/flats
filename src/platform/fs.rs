@@ -16,6 +16,7 @@
 //! | sync a directory | `fsync` | `F_FULLFSYNC` (by `std`) | needs a write handle opened with `FILE_FLAG_BACKUP_SEMANTICS` |
 //! | sync a mapping | `msync` | `msync`, then `F_FULLFSYNC`: `msync` stops at the drive's cache | `FlushViewOfFile` + `FlushFileBuffers` (by `memmap2`) |
 //! | shorten a log open for append | `ftruncate` | `ftruncate` | not allowed on an append handle |
+//! | grow a tiny file | in place | in place | may move it, header and all |
 //! | rename a directory with mapped files in it | yes | yes | no |
 //! | files are sparse | yes | yes | only when asked |
 
@@ -86,6 +87,34 @@ pub fn truncate_log(file: &File, path: &Path, len: u64) -> io::Result<()> {
         let _ = file;
         fs::OpenOptions::new().write(true).open(path)?.set_len(len)
     }
+}
+
+/// Write `head`, the first bytes of the new, empty `file`, such that growing
+/// the file later cannot put them at risk.
+#[cfg(not(windows))]
+pub fn start_file(file: &mut File, head: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    file.write_all(head)
+}
+
+/// Write `head`, the first bytes of the new, empty `file`, such that growing
+/// the file later cannot put them at risk.
+///
+/// NTFS keeps a file of up to a few hundred bytes inside its own metadata and
+/// moves it to the disk proper once it outgrows that. A power cut during the
+/// move can keep the new length and lose the bytes. A file that has moved out
+/// stays out, so do it now, while there is nothing to lose: grow it to a page,
+/// then cut it back.
+#[cfg(windows)]
+pub fn start_file(file: &mut File, head: &[u8]) -> io::Result<()> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let mut page = [0u8; 4096];
+    page[..head.len()].copy_from_slice(head);
+    file.write_all(&page)?;
+    file.sync_all()?;
+    file.set_len(head.len() as u64)?;
+    file.seek(SeekFrom::End(0))?;
+    Ok(())
 }
 
 /// Rename `from` to `to`, replacing a file already there.
