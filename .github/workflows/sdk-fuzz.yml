@@ -1,6 +1,7 @@
 name: SDK fuzz
 
-# Random workloads through every SDK (fuzz/sdk_diff.sh): C, Python, Node and
+# Close, interrupt and abandon databases under load (fuzz/sdk_stress.sh, nightly),
+# and random workloads through every SDK (fuzz/sdk_diff.sh): C, Python, Node and
 # Java must all give the C API's answers.
 #
 #   * every pull request: a few workloads;
@@ -76,9 +77,39 @@ jobs:
           path: target/sdk-workloads
           if-no-files-found: ignore
 
+  lifecycle:
+    name: SDK lifecycle stress
+    # The ordinary SDK jobs in ci.yml already run a few rounds on every PR.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: maven
+          cache-dependency-path: sdk/java/pom.xml
+      - name: Close, interrupt and abandon under load
+        run: FLATS_STRESS_SEED=$(( ${{ github.run_number }} * 100000 )) fuzz/sdk_stress.sh 1000
+      - name: upload what failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-failures-lifecycle
+          path: target/sdk-stress-failures
+          if-no-files-found: ignore
+
   report:
     name: open issues for nightly failures
-    needs: [sdks]
+    needs: [sdks, lifecycle]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:
