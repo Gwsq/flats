@@ -163,6 +163,31 @@ jobs:
       - name: Node.js
         run: node --test sdk/node/test/
 
+  # Java 24 is the oldest version the SDK supports; 25 is the current LTS.
+  sdk-java:
+    name: sdk · Java ${{ matrix.java }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [24, 25]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+          cache-dependency-path: sdk/java/pom.xml
+      - name: Build the jar and test it
+        run: sdk/java/build_jar.sh
+
   # ── Sanitizers: AddressSanitizer over the unsafe-heavy suites ─────────────
   sanitizers:
     name: AddressSanitizer

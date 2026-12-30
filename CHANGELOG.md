@@ -12,7 +12,9 @@ follow [docs/versioning.md](docs/versioning.md).
   - Python over ctypes (`sdk/python`), with an asyncio API (`flats.aio`),
     type stubs and a wheel build;
   - Node.js over N-API (`sdk/node`), with a Promise API, TypeScript types and
-    prebuilt-addon packaging.
+    prebuilt-addon packaging;
+  - Java 24+ over `java.lang.foreign` (`sdk/java`), as a jar that bundles the
+    native library.
 - **V-SQL**:
   - `?` parameters;
   - `LIMIT` / `OFFSET`;

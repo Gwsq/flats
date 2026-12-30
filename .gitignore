@@ -8,6 +8,7 @@ __pycache__/
 # Packaging outputs
 sdk/node/prebuilds/
 sdk/python/dist/
+sdk/java/target/
 sdk/python/build/
 sdk/python/*.egg-info/
 sdk/python/flats/libflats_c.so
