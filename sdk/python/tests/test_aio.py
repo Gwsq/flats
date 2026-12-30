@@ -121,6 +121,26 @@ class TestAioLifecycle(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(flats.FlatsError):
                 await flats.aio.open(f.name)
 
+    async def test_cancelled_read_does_not_skip_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = await flats.aio.open(os.path.join(d, "db"))
+            await db.execute(SCHEMA)
+            await db.insert("docs", rows(20_000))
+            async with await db.query("SELECT year FROM docs;", chunk_rows=5_000) as cursor:
+                seen = []
+                for _ in range(5_000):
+                    seen.append((await cursor.__anext__())[0])
+                try:
+                    row = await asyncio.wait_for(cursor.__anext__(), 0.0005)
+                    seen.append(row[0])
+                except asyncio.TimeoutError:
+                    pass
+                async for row in cursor:
+                    seen.append(row[0])
+                self.assertEqual(len(seen), 20_000)
+                self.assertEqual(sorted(seen), list(range(20_000)))
+            await db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

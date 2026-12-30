@@ -44,6 +44,7 @@ class AsyncCursor:
         self.columns = cursor.columns
         self._buffer = []
         self._at = 0
+        self._pending = None
 
     @property
     def closed(self):
@@ -51,18 +52,32 @@ class AsyncCursor:
 
     def close(self):
         self._buffer, self._at = [], 0
+        self._pending = None
         self._cursor.close()
 
     def __aiter__(self):
         return self
 
     async def __anext__(self):
-        if self._at >= len(self._buffer):
+        while self._at >= len(self._buffer):
             if self._cursor.closed:
                 raise StopAsyncIteration
-            self._buffer, self._at = await _in_thread(self._cursor._take_chunk), 0
-            if not self._buffer:
+            if self._pending is None:
+                loop = asyncio.get_running_loop()
+                fut = loop.run_in_executor(None, self._cursor._take_chunk)
+                fut.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+                self._pending = fut
+            try:
+                rows = await asyncio.shield(self._pending)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._pending = None
+                raise
+            self._pending = None
+            if not rows:
                 raise StopAsyncIteration
+            self._buffer, self._at = rows, 0
         row = self._buffer[self._at]
         self._at += 1
         return row
