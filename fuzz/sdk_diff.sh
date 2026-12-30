@@ -19,32 +19,36 @@ rm -rf "$FLATS_SDK_OUT" "$failures"
 mkdir -p "$failures"
 
 # run NAME COMMAND...: keep the output only if it fails.
-status=0
 run() {
   local name=$1 log=$failures/$1.txt
   shift
-  echo "== $name"
-  if "$@" 2>&1 | tee "$log"; then
+  if "$@" >"$log" 2>&1; then
     rm "$log"
+    echo "ok $name"
   else
-    status=1
     echo "!! $name failed"
+    cat "$log"
+    return 1
   fi
 }
 
 cargo build -q --release --locked -p flats-c -p flats-node
-run "C and Rust" cargo test -q --release --locked -p flats-c --test random_workloads
-ls "$FLATS_SDK_OUT"/*.txt >/dev/null 2>&1 || exit 1
+run "C and Rust" cargo test -q --release --locked -p flats-c --test random_workloads || exit 1
 
 export FLATS_CONFORMANCE=$FLATS_SDK_OUT
+# Side by side: each has its own databases, and mostly waits for the disk.
+pids=()
 python_sdk() { (cd sdk/python && python3 -m unittest tests.test_conformance); }
 for sdk in ${SDKS:-c python node java}; do
   case $sdk in
-    c) run C cargo test -q --release --locked -p flats-c --test conformance ;;
-    python) run Python python_sdk ;;
-    node) run Node node --test --test-reporter=dot sdk/node/test/conformance.test.js ;;
-    java) run Java mvn -B -q -f sdk/java/pom.xml package -Dtest=ConformanceTest ;;
+    c) run C cargo test -q --release --locked -p flats-c --test conformance & ;;
+    python) run Python python_sdk & ;;
+    node) run Node node --test --test-reporter=dot sdk/node/test/conformance.test.js & ;;
+    java) run Java mvn -B -q -f sdk/java/pom.xml package -Dtest=ConformanceTest & ;;
     *) echo "no SDK called $sdk" >&2; exit 2 ;;
   esac
+  pids+=($!)
 done
+status=0
+for pid in "${pids[@]}"; do wait "$pid" || status=1; done
 exit $status
