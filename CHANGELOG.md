@@ -70,6 +70,8 @@ follow [docs/versioning.md](docs/versioning.md).
 ### Fixed
 
 - **Crash safety:**
+  - a missing `catalog.snap` opened as an empty database, and the next `CREATE
+    COLLECTION` overwrote the old rows; it is now refused;
   - a crash between a checkpoint's two metadata snapshots could open with
     rows whose values were missing (the metadata index is now checkpointed
     last);

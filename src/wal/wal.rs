@@ -34,6 +34,7 @@
 //! row); the stores themselves are never imported here.
 
 use std::any::Any;
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -1257,43 +1258,90 @@ fn recover<A: Apply>(path: &Path, applier: &mut A, skip_through: u64) -> io::Res
     })
 }
 
+/// Whether the log at `path` holds anything past its header. Judged by length
+/// alone: a damaged log still counts, because something was written to it.
+pub(crate) fn has_frames(path: &Path) -> io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(m) => Ok(m.len() > WAL_HEADER_BYTES as u64),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// The highest LSN of any valid frame in the log at `path` (0 if there is
 /// none, or no log): where everything already logged ends. Stops at the first
 /// torn or corrupt frame, exactly as recovery does, and applies nothing.
 pub(crate) fn last_lsn(path: &Path) -> io::Result<u64> {
+    let mut last = 0;
+    walk(path, |lsn, _| {
+        last = last.max(lsn);
+        Ok(())
+    })?;
+    Ok(last)
+}
+
+/// The collections the log at `path` creates, if replaying it from nothing
+/// would rebuild all it describes: it still starts at the first record ever
+/// written, and creates every collection it writes to. `None` if not.
+pub(crate) fn creates_all_it_uses(path: &Path) -> io::Result<Option<HashSet<u32>>> {
+    let mut first = None;
+    let mut created = HashSet::new();
+    let mut whole = true;
+    walk(path, |lsn, payload| {
+        first.get_or_insert(lsn);
+        let used = match Record::decode(payload)? {
+            Record::CreateCollection { config } => {
+                created.insert(config.id);
+                return Ok(());
+            }
+            Record::Insert { collection, .. }
+            | Record::Delete { collection, .. }
+            | Record::Mutate { collection, .. }
+            | Record::Upsert { collection, .. } => collection,
+            Record::DropCollection { id } => id,
+        };
+        whole &= created.contains(&used);
+        Ok(())
+    })?;
+    Ok((whole && first == Some(1)).then_some(created))
+}
+
+/// Call `f` with the LSN and payload of every valid frame of the log at
+/// `path`, stopping where recovery would. No file means no frames. The file
+/// header is not checked: recovery does that.
+fn walk(path: &Path, mut f: impl FnMut(u64, &[u8]) -> io::Result<()>) -> io::Result<()> {
     let file = match File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
     let mut reader = BufReader::new(file);
     let mut file_header = [0u8; WAL_HEADER_BYTES];
     if !matches!(read_exact_or_eof(&mut reader, &mut file_header)?, ReadOutcome::Full) {
-        return Ok(0);
+        return Ok(());
     }
-    let mut last = 0;
     loop {
         let mut header = [0u8; HEADER_BYTES];
         if !matches!(read_exact_or_eof(&mut reader, &mut header)?, ReadOutcome::Full) {
-            return Ok(last);
+            return Ok(());
         }
         let len = le_u32(&header, 0) as usize;
         let crc = le_u32(&header, 4);
         let lsn = le_u64(&header, 8);
         if len > MAX_FRAME_BYTES {
-            return Ok(last);
+            return Ok(());
         }
         let mut payload = vec![0u8; len];
         if !matches!(read_exact_or_eof(&mut reader, &mut payload)?, ReadOutcome::Full) {
-            return Ok(last);
+            return Ok(());
         }
         let mut crc_input = Vec::with_capacity(LSN_BYTES + len);
         crc_input.extend_from_slice(&lsn.to_le_bytes());
         crc_input.extend_from_slice(&payload);
         if crc32(&crc_input) != crc {
-            return Ok(last);
+            return Ok(());
         }
-        last = last.max(lsn);
+        f(lsn, &payload)?;
     }
 }
 

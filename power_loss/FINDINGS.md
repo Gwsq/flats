@@ -1,6 +1,7 @@
 # Power-loss findings, 2026-12-29
 
-Collected before fixing anything. Engine under test: `34b30cb`.
+Collected before fixing anything. Engine under test: `34b30cb`. Each issue that
+has been fixed since says so under its title.
 
 ## Results
 
@@ -19,6 +20,9 @@ that, but it's the harshest case, and NTFS sometimes damages itself there: the
 ## Issues in Flats
 
 ### 1. A missing `catalog.snap` opens as an empty database — critical, every OS
+
+**Fixed:** open refuses and writes nothing, unless nothing would be lost by
+starting over. Tests: `tests/missing_catalog.rs`.
 
 `load_catalog` reads "not found" as "new database". Open then succeeds with no
 collections and writes an empty catalog over the evidence. If the log still has
