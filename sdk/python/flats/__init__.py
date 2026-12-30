@@ -300,39 +300,71 @@ class Cursor:
     """
 
     def __init__(self, handle, chunk_rows):
+        self._lock = threading.Condition()
+        self._active = 0
+        self._closing = False
         self._cur = handle
         self._chunk_rows = chunk_rows
         self._buffer = []
         self._at = 0
         self._done = False
+        self._columns = ()
         # The column names come with the first chunk.
         self._fill()
         self.columns = self._columns
 
     def _fill(self):
+        with self._lock:
+            while self._active > 0 and not self._closing and self._cur is not None:
+                self._lock.wait()
+            if self._closing or self._cur is None or self._done:
+                self._buffer, self._at = [], 0
+                return False
+            cur = self._cur
+            self._active += 1
+
         res = ctypes.POINTER(_Result)()
-        _check(_lib.flats_cursor_next(self._cur, self._chunk_rows, ctypes.byref(res)))
+        columns = ()
+        rows = []
+        free_cur = None
         try:
-            columns, rows = _columns_and_rows(res)
+            _check(_lib.flats_cursor_next(cur, self._chunk_rows, ctypes.byref(res)))
+            try:
+                columns, rows = _columns_and_rows(res)
+            finally:
+                _lib.flats_result_free(res)
         finally:
-            _lib.flats_result_free(res)
-        self._columns = tuple(columns)
-        self._buffer, self._at = rows, 0
-        if not rows:
-            self._release()
+            with self._lock:
+                self._active -= 1
+                self._lock.notify_all()
+                if not self._closing and self._cur is cur:
+                    self._columns = tuple(columns)
+                    self._buffer, self._at = rows, 0
+                    if not rows:
+                        self._done = True
+                        free_cur, self._cur = self._cur, None
+        if free_cur:
+            _lib.flats_cursor_free(free_cur)
+        return bool(rows)
 
     @property
     def closed(self):
-        return self._cur is None
+        return self._cur is None or self._closing
 
     def close(self):
         """Release the cursor. Idempotent; iteration then simply ends."""
-        self._buffer, self._at = [], 0
         self._release()
 
     def _release(self):
-        cur, self._cur = self._cur, None
-        self._done = True
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self._closing = True
+            self._done = True
+            self._buffer, self._at = [], 0
+            lock.wait_for(lambda: self._active == 0)
+            cur, self._cur = self._cur, None
         if cur:
             _lib.flats_cursor_free(cur)
 
@@ -340,23 +372,34 @@ class Cursor:
         """Every buffered row plus, if those are used up, the next chunk —
         blocking. ``[]`` once exhausted. (``flats.aio`` runs this on a thread.)
         """
-        if self._at >= len(self._buffer) and not self._done:
-            self._fill()
-        rows, self._buffer, self._at = self._buffer[self._at:], [], 0
-        return rows
+        with self._lock:
+            if self._at < len(self._buffer):
+                rows, self._buffer, self._at = self._buffer[self._at:], [], 0
+                return rows
+            if self._done or self._closing or self._cur is None:
+                return []
+        self._fill()
+        with self._lock:
+            if self._closing:
+                self._buffer, self._at = [], 0
+                return []
+            rows, self._buffer, self._at = self._buffer[self._at:], [], 0
+            return rows
 
     def __iter__(self):
         return self
 
     def __next__(self):
         while True:
-            if self._at < len(self._buffer):
-                row = self._buffer[self._at]
-                self._at += 1
-                return row
-            if self._done:
+            with self._lock:
+                if self._at < len(self._buffer):
+                    row = self._buffer[self._at]
+                    self._at += 1
+                    return row
+                if self._done or self._closing or self._cur is None:
+                    raise StopIteration
+            if not self._fill():
                 raise StopIteration
-            self._fill()
 
     def __enter__(self):
         return self

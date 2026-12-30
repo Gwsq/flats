@@ -71,7 +71,7 @@ class AsyncCursor:
         return self
 
     async def __aexit__(self, *exc):
-        self.close()
+        await _in_thread(self.close)
 
 
 class AsyncDatabase:

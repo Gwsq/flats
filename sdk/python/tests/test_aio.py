@@ -121,6 +121,25 @@ class TestAioLifecycle(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(flats.FlatsError):
                 await flats.aio.open(f.name)
 
+    async def test_closing_cursor_after_cancelled_read_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = await flats.aio.open(os.path.join(d, "db"))
+            await db.execute(SCHEMA)
+            await db.insert("docs", rows(20_000))
+            for i in range(50):
+                async with await db.query("SELECT id, year FROM docs;", chunk_rows=10_000) as cursor:
+                    for _ in range(10_000):
+                        await cursor.__anext__()
+                    read = asyncio.ensure_future(cursor.__anext__())
+                    await asyncio.sleep((i % 5) / 2000)
+                    read.cancel()
+                    try:
+                        await read
+                    except asyncio.CancelledError:
+                        pass
+                self.assertTrue(cursor.closed)
+            await db.close()
+
 
 if __name__ == "__main__":
     unittest.main()
