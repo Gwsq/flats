@@ -244,7 +244,7 @@ accessors and free them with `flats_result_free`.
 
 If a collection's files are damaged (disk corruption, a bad copy) and the log
 can't repair them, `flats_open` fails with `FLATS_ERR_ENGINE` and a message
-naming the file, and nothing on disk changes. Restore a backup. With no
+naming the file, and no data is deleted. Restore a backup. With no
 backup, `flats_open_salvage(path, &db)` opens it anyway: the damaged
 collection comes back with only the rows written since its last checkpoint,
 and the damaged file is kept as `<name>.damaged`. On a healthy database it is

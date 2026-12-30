@@ -256,7 +256,7 @@ pub enum Error {
     /// A file the database can't open without losing data: `catalog.snap`
     /// failed its checks, or a collection's store file is damaged or missing
     /// and the write-ahead log no longer holds what it did. The message names
-    /// the file (and the collection). Nothing on disk was changed: restore a
+    /// the file (and the collection). No data was deleted: restore a
     /// backup, or see [`Db::open_salvage`](crate::Db::open_salvage).
     ///
     /// A store file the log CAN rebuild (nothing was checkpointed since its

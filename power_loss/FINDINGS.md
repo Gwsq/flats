@@ -17,6 +17,22 @@ failure the drive had torn or reordered unflushed writes. A real drive may do
 that, but it's the harshest case, and NTFS sometimes damages itself there: the
 `churned` control, which has no database in it, lost a file the same way.
 
+## After the fixes
+
+| | cuts checked | failures |
+|---|---|---|
+| Linux, new recordings | 3,176 | 0 |
+| Windows, new recordings | 1,556 | 1, a refusal |
+| Windows, 12 cuts that used to fail | 12 | 8, all refusals |
+
+Nothing opened empty or lost a write silently. In every refusal but two, NTFS had
+lost or damaged files the database can't do without. The other two are logs
+without a header (issue 4) that the old engine recorded; no new recording has one.
+
+One Windows recording (`sim`, seed 7) could not have a quarter of its cuts
+checked, because the guest would not release the volume. The engine from before
+the fixes does the same on it.
+
 ## Issues in Flats
 
 ### 1. A missing `catalog.snap` opens as an empty database — critical, every OS
@@ -88,6 +104,9 @@ blames an old build.
   header that is all zeros as an empty log only when the stores prove that's safe.
 
 ### 5. An error says "Nothing was changed" when something was — low
+
+**Fixed:** the messages and docs now say "No data was deleted", which is what a
+refusal guarantees. Tests: `tests/refusal_message.rs`.
 
 `tuples.snap is missing … Nothing was changed`, but open had already moved
 `collection-0.gen-17` to `collection-0`. Harmless, but wrong.

@@ -119,7 +119,7 @@ public final class Database implements AutoCloseable {
      * @param directory where the database lives
      * @return the open database
      * @throws FlatsException.Engine if it is open elsewhere, or if a file is
-     *     damaged beyond what the log can repair. Nothing on disk changes then:
+     *     damaged beyond what the log can repair. No data is deleted then:
      *     restore a backup, or see {@link #openSalvage}
      */
     public static Database open(Path directory) {
