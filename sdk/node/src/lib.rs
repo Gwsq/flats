@@ -52,6 +52,13 @@ const NAPI_BIGINT: i32 = 9;
 const NAPI_FLOAT32_ARRAY: i32 = 7;
 const NAPI_FLOAT64_ARRAY: i32 = 8;
 
+// The host process provides these. On Linux and macOS the symbols are resolved
+// when it loads the addon (`build.rs` allows that on macOS); on Windows an
+// import has to say which module it comes from.
+#[cfg_attr(
+    windows,
+    link(name = "node.exe", kind = "raw-dylib", modifiers = "+verbatim")
+)]
 unsafe extern "C" {
     fn napi_create_function(
         env: napi_env,

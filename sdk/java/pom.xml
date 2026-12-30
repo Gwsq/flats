@@ -2,7 +2,7 @@
 <!--
   The Flats Java SDK. No runtime dependencies; JUnit is for the tests only.
 
-  The jar bundles target/release/libflats_c.so for the machine it is built on,
+  The jar bundles the library in target/release for the machine it is built on,
   so build that first (or run build_jar.sh, which does both).
 
   The license is not set yet: that is the code owner's decision, and Maven
@@ -26,6 +26,9 @@
     <maven.compiler.release>24</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <flats.libdir>${project.basedir}/../../target/release</flats.libdir>
+    <!-- Linux; the profiles below change these on macOS and Windows. -->
+    <flats.platform>linux</flats.platform>
+    <flats.libname>libflats_c.so</flats.libname>
   </properties>
 
   <dependencies>
@@ -37,15 +40,34 @@
     </dependency>
   </dependencies>
 
+  <profiles>
+    <profile>
+      <id>macos</id>
+      <activation><os><family>mac</family></os></activation>
+      <properties>
+        <flats.platform>macos</flats.platform>
+        <flats.libname>libflats_c.dylib</flats.libname>
+      </properties>
+    </profile>
+    <profile>
+      <id>windows</id>
+      <activation><os><family>windows</family></os></activation>
+      <properties>
+        <flats.platform>windows</flats.platform>
+        <flats.libname>flats_c.dll</flats.libname>
+      </properties>
+    </profile>
+  </profiles>
+
   <build>
     <resources>
       <resource>
         <directory>${flats.libdir}</directory>
         <includes>
-          <include>libflats_c.so</include>
+          <include>${flats.libname}</include>
         </includes>
         <!-- NativeLibrary looks here, by the same os.arch. -->
-        <targetPath>io/github/luisurdanetaw/flats/native/linux-${os.arch}</targetPath>
+        <targetPath>io/github/luisurdanetaw/flats/native/${flats.platform}-${os.arch}</targetPath>
       </resource>
     </resources>
     <plugins>

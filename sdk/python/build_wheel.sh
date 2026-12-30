@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a wheel that bundles libflats_c.so: sdk/python/dist/flats-*.whl.
+# Build a wheel that bundles the Flats library: sdk/python/dist/flats-*.whl.
 #
 #   sdk/python/build_wheel.sh
 #
@@ -10,9 +10,14 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 cargo build --release -p flats-c --manifest-path "$root/Cargo.toml"
-cp "$root/target/release/libflats_c.so" "$here/flats/libflats_c.so"
-trap 'rm -f "$here/flats/libflats_c.so"' EXIT
+case "$(uname -s)" in
+  Darwin) lib=libflats_c.dylib ;;
+  MINGW* | MSYS* | CYGWIN*) lib=flats_c.dll ;;
+  *) lib=libflats_c.so ;;
+esac
+cp "$root/target/release/$lib" "$here/flats/$lib"
+trap 'rm -f "$here/flats/$lib"' EXIT
 rm -rf "$here/build" "$here/dist" "$here"/*.egg-info
-(cd "$here" && python3 setup.py -q bdist_wheel)
+(cd "$here" && "${PYTHON:-python3}" setup.py -q bdist_wheel)
 rm -rf "$here/build" "$here"/*.egg-info
 ls "$here"/dist/*.whl

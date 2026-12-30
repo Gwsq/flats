@@ -1,0 +1,4 @@
+# Database files, byte for byte: a line-ending conversion would corrupt them.
+tests/fixtures/** -text
+# Shell scripts must keep LF even in a Windows checkout.
+*.sh text eol=lf

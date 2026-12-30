@@ -32,6 +32,11 @@ follow [docs/versioning.md](docs/versioning.md).
 - **Safety limits**: statement size, expression depth and term caps;
   collection size checks before anything is logged.
 - **A directory lock**: a database can be open in one handle at a time.
+- **macOS and Windows** (experimental): the engine and every SDK. What differs
+  between systems is in `src/platform/fs.rs`. Windows can't rename a directory
+  in use, so there a compaction commits by replacing `collection-N.current`, a
+  small file naming the new directory; the next open, on any system, restores
+  the usual layout.
 - **Testing**: differential testing against a reference model and against
   SQLite; SIGKILL and fault-point crash tests; a syscall-order power-loss
   check; coverage-guided fuzzing; concurrency tests; upgrade tests against a
@@ -96,6 +101,10 @@ follow [docs/versioning.md](docs/versioning.md).
 
 All readable from earlier versions (`tests/upgrade.rs`):
 
+- **Compaction pointer v1 (new, written on Windows only):**
+  `collection-N.current` beside `collection-N.gen-M/`, from a compaction until
+  the next open. Builds from before it don't know the file: open the database
+  once with this build before going back to one.
 - **WAL v7:** adds `DropCollection` (v6) and `Upsert` (v7). v5 and v6 logs
   replay.
 - **Catalog v5:** adds `next_id` (v4) and the "files before registration"

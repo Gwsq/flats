@@ -1,7 +1,8 @@
 """Flats — a tiny embeddable vector database. Python bindings.
 
 A thin ctypes layer over the C ABI (``sdk/c/include/flats.h``). No third-party
-packages; the only requirement is the shared library ``libflats_c.so``.
+packages; the only requirement is the shared library (``libflats_c.so``;
+``.dylib`` on macOS, ``flats_c.dll`` on Windows).
 
     import flats
 
@@ -14,7 +15,7 @@ packages; the only requirement is the shared library ``libflats_c.so``.
         for row in db.search("docs", [0.1, 0.2, 0.3], k=5, returning=["id", "score"]):
             print(row)
 
-Finding the library: ``FLATS_LIBRARY`` (a path to the .so) wins; otherwise the
+Finding the library: ``FLATS_LIBRARY`` (a path to the library) wins; otherwise the
 package directory, then a Flats checkout's ``target/release`` and
 ``target/debug``.
 """
@@ -24,6 +25,7 @@ import ctypes
 import math
 import os
 import re
+import sys
 import threading
 from collections.abc import Mapping, Sequence
 
@@ -96,16 +98,20 @@ _INT, _FLOAT, _TEXT, _VECTOR = 1, 2, 3, 4
 # ---------------------------------------------------------------------------
 
 
+#: What cargo calls the shared library on this system.
+_LIBRARY = {"darwin": "libflats_c.dylib", "win32": "flats_c.dll"}.get(sys.platform, "libflats_c.so")
+
+
 def _candidates():
     env = os.environ.get("FLATS_LIBRARY")
     if env:
         yield env
         return
     here = os.path.dirname(os.path.abspath(__file__))
-    yield os.path.join(here, "libflats_c.so")
+    yield os.path.join(here, _LIBRARY)
     root = os.path.abspath(os.path.join(here, "..", "..", ".."))
     for profile in ("release", "debug"):
-        yield os.path.join(root, "target", profile, "libflats_c.so")
+        yield os.path.join(root, "target", profile, _LIBRARY)
 
 
 def _load():
@@ -115,7 +121,7 @@ def _load():
             return _declare(ctypes.CDLL(path))
         tried.append(path)
     raise ImportError(
-        "flats: libflats_c.so not found (build it with `cargo build --release -p flats-c`, "
+        f"flats: {_LIBRARY} not found (build it with `cargo build --release -p flats-c`, "
         "or set FLATS_LIBRARY). Looked in: " + ", ".join(tried)
     )
 

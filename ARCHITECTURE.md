@@ -526,13 +526,14 @@ under the same `// SAFETY:` rule as the engine's quarantines.
 | **Idempotent recovery** | positional records; `write_at`/`insert_row`/`write_row`/deletes all no-op on re-application |
 | **Gap-free monotonic LSNs** | assigned only by the single commit thread; reclaimed on failure |
 | **Catalog survives restarts** | `catalog.snap`, atomic-rename; conflicts refused loudly |
-| **Compaction is crash-safe and invisible to readers** | build off-thread, write gate + one-thread flip, rename commit point, `settle` on open, per-collection replay floors, epoch-checked reads (§6) |
+| **Compaction is crash-safe and invisible to readers** | build off-thread, write gate + one-thread flip, rename commit point (a pointer file on Windows), `settle` on open, per-collection replay floors, epoch-checked reads (§6) |
 | **One handle per directory** | exclusive OS lock (`flock`) on `<dir>/LOCK`, taken first in `Db::open`, held by the `Db`, released by the OS on process death |
 
 **Not** guaranteed:
 
-- Real power-loss durability on macOS (`sync_data` ≠ `F_FULLFSYNC`; noted in
-  `commit_batch`).
+- Power-loss durability on macOS and Windows has not been *tested*. The code
+  asks for it (`F_FULLFSYNC`, `FlushFileBuffers`; `src/platform/fs.rs`), but
+  only Linux has the syscall-order check (`tests/sync_order.rs`).
 - The transient-failure phantom-ordinal hole (documented as deferred in
   `Db::insert`).
 - Per-collection truncation precision — the WAL still truncates at the

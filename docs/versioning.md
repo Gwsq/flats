@@ -58,7 +58,7 @@ does. From 1.0 on, only a major bump breaks anything below.
 2. Bump the version in `Cargo.toml`, `sdk/c/Cargo.toml`,
    `sdk/node/Cargo.toml`, `sdk/node/package.json`, `sdk/python/setup.py`
    and `sdk/java/pom.xml`.
-3. **Python:** `sdk/python/build_wheel.sh`, then `auditwheel repair` on a
+3. **Python:** `sdk/python/build_wheel.sh` on each platform; on Linux, then `auditwheel repair` on a
    manylinux image.
 4. **Node:** `sdk/node/scripts/prebuild.sh` on each platform, then
    `npm pack`.

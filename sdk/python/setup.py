@@ -41,7 +41,7 @@ setup(
     long_description_content_type="text/markdown",
     python_requires=">=3.8",
     packages=["flats"],
-    package_data={"flats": ["libflats_c.so", "py.typed", "*.pyi"]},
+    package_data={"flats": ["libflats_c.so", "libflats_c.dylib", "flats_c.dll", "py.typed", "*.pyi"]},
     include_package_data=True,
     distclass=BinaryDistribution,
     cmdclass={"bdist_wheel": PlatformWheel},

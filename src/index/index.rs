@@ -87,6 +87,7 @@ use roaring::RoaringBitmap;
 use super::quant::{self, PARAM_BYTES, REFINE_BYTES, RefineParams, RowParams};
 use super::search::{self, Filter, SearchOptions, SearchStats};
 use crate::error::{Error, Result};
+use crate::osfs::MapSync;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"FLAT");
 const VERSION: u32 = 4;
@@ -166,6 +167,8 @@ pub(super) struct FlatIndexInner {
     /// through `base` (see module docs). Kept here so the mapping outlives the
     /// handles; dropped (unmapped) when the last `Arc` goes away.
     _mmap: MmapMut,
+    /// Finishes what flushing the mapping starts, where that isn't enough.
+    map_sync: MapSync,
     /// Base of the mapping, captured from `as_mut_ptr()` at construction so it
     /// carries write provenance over the whole region.
     base: *mut u8,
@@ -373,6 +376,7 @@ impl FlatIndex {
             .open(&tmp)?;
 
         let len = layout(dim.get(), capacity)?.total;
+        crate::osfs::mark_sparse(&file);
         file.set_len(len as u64)?; // sparse: only touched pages occupy disk
         fail_point!("index.create.before_header");
 
@@ -393,12 +397,12 @@ impl FlatIndex {
         mmap.flush()?; // make the freshly created file valid on disk
         file.sync_all()?; // ...and its size and metadata
         // The mapping follows the inode, so it stays valid across the rename.
-        std::fs::rename(&tmp, path)?;
+        crate::osfs::rename(&tmp, path)?;
         if let Some(dir) = path.parent() {
-            std::fs::File::open(dir)?.sync_all()?;
+            crate::osfs::sync_dir(dir)?;
         }
 
-        build(mmap, dim, capacity, 0, 0, 0, 0, 0)
+        build(mmap, MapSync::new(&file)?, dim, capacity, 0, 0, 0, 0, 0)
     }
 
     /// Opens an existing index file, selecting the freshest valid header slot.
@@ -463,6 +467,7 @@ impl FlatIndex {
 
         build(
             mmap,
+            MapSync::new(&file)?,
             dim,
             capacity,
             slot.count,
@@ -500,6 +505,7 @@ fn upgrade_v3(
 ) -> Result<(MmapMut, usize, Slot)> {
     let geometry = layout(dim, capacity)?;
     if file.metadata()?.len() < geometry.total as u64 {
+        crate::osfs::mark_sparse(file);
         file.set_len(geometry.total as u64)?;
     }
     // SAFETY: the file is open read-write and was just sized to at least
@@ -539,6 +545,7 @@ fn upgrade_v3(
     let at = slot_offset(target);
     write_slot(&mut mmap[at..at + SLOT_BYTES], &upgraded);
     mmap.flush_range(at, SLOT_BYTES)?;
+    MapSync::new(file)?.finish()?;
     Ok((mmap, target, upgraded))
 }
 
@@ -546,6 +553,7 @@ fn upgrade_v3(
 #[allow(clippy::too_many_arguments)]
 fn build(
     mut mmap: MmapMut,
+    map_sync: MapSync,
     dim: NonZeroUsize,
     capacity: usize,
     count: u32,
@@ -562,6 +570,7 @@ fn build(
     let len = mmap.len();
     let inner = Arc::new(FlatIndexInner {
         _mmap: mmap,
+        map_sync,
         base,
         len,
         dim,
@@ -785,6 +794,7 @@ impl Writer {
     pub fn sync_data(&self) -> Result<()> {
         let len = self.inner.len - VECTORS_OFFSET;
         self.inner._mmap.flush_range(VECTORS_OFFSET, len)?;
+        self.inner.map_sync.finish()?;
         Ok(())
     }
 
@@ -823,6 +833,7 @@ impl Writer {
         self.inner
             ._mmap
             .flush_range(slot_offset(slot), SLOT_BYTES)?;
+        self.inner.map_sync.finish()?;
         self.active_slot = slot;
         self.seq = seq;
         self.checkpoint_lsn = last_lsn;

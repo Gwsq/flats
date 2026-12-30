@@ -273,7 +273,7 @@ fn open_collection(
     // An interrupted compaction can leave the directory mid-swap; resolve that
     // first. A no-op otherwise.
     compact::settle(dir, cfg.id)?;
-    open_collection_with(&collection_dir(dir, cfg.id), cfg, salvage, must_exist)
+    open_collection_with(&compact::home_dir(dir, cfg.id)?, cfg, salvage, must_exist)
 }
 
 /// The watermark `open_collection` reports for a collection salvage had to
@@ -1118,7 +1118,7 @@ impl IndexApplier {
         let up_to = self.checkpoint()?;
         copy_file_synced(&self.dir.join(CATALOG_FILE), &dest.join(CATALOG_FILE))?;
         for cfg in &self.registry {
-            let from = collection_dir(&self.dir, cfg.id);
+            let from = compact::home_dir(&self.dir, cfg.id).map_err(to_io)?;
             let to = collection_dir(dest, cfg.id);
             std::fs::create_dir_all(&to)?;
             for entry in std::fs::read_dir(&from)? {
@@ -1130,13 +1130,13 @@ impl IndexApplier {
                 }
                 copy_file_synced(&entry.path(), &to.join(&name))?;
             }
-            std::fs::File::open(&to)?.sync_all()?;
+            crate::osfs::sync_dir(&to)?;
         }
         let wal = Db::wal_path(&self.dir);
         if wal.exists() {
             copy_file_synced(&wal, &Db::wal_path(dest))?;
         }
-        std::fs::File::open(dest)?.sync_all()?;
+        crate::osfs::sync_dir(dest)?;
         Ok(up_to)
     }
 
@@ -1199,7 +1199,7 @@ impl IndexApplier {
             // stores fsync'd their own files, but the parent dir entry is
             // separate. (Replay would heal it anyway; this just makes the
             // common case not need healing.)
-            std::fs::File::open(&self.dir)?.sync_all()?;
+            crate::osfs::sync_dir(&self.dir)?;
 
             // Register durably BEFORE publishing anything in memory.
             let mut registry = self.registry.clone();
@@ -1532,7 +1532,7 @@ fn create_dir_durably(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     for d in &missing {
         if let Some(parent) = d.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::File::open(parent)?.sync_all()?;
+            crate::osfs::sync_dir(parent)?;
         }
     }
     Ok(())
@@ -1565,7 +1565,7 @@ fn persist_catalog(
 fn materialize_fresh(dir: &Path, cfg: &CollectionConfig) -> Result<()> {
     remove_collection_files(dir, cfg.id)?;
     drop(open_collection(dir, cfg, false, false)?);
-    std::fs::File::open(dir)?.sync_all()?;
+    crate::osfs::sync_dir(dir)?;
     Ok(())
 }
 
@@ -1576,23 +1576,28 @@ fn remove_collection_files(dir: &Path, id: u32) -> io::Result<()> {
         collection_dir(dir, id),
         compact::staging_dir(dir, id),
         compact::retired_dir(dir, id),
-    ] {
-        match std::fs::remove_dir_all(&path) {
+    ]
+    .into_iter()
+    .chain(compact::generation_dirs(dir, id)?.into_iter().map(|(_, path)| path))
+    {
+        match crate::osfs::remove_dir_all(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
-    std::fs::File::open(dir)?.sync_all()
+    compact::remove_pointer(dir, id)?;
+    crate::osfs::sync_dir(dir)
 }
 
 /// The collection id a `collection-{id}` directory entry (or its `.compact` /
-/// `.old` sibling) belongs to; `None` for anything else.
+/// `.old` / `.gen-N` sibling) belongs to; `None` for anything else.
 fn collection_id_of_entry(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("collection-")?;
     let digits = rest
         .strip_suffix(".compact")
         .or_else(|| rest.strip_suffix(".old"))
+        .or_else(|| rest.split_once(".gen-").map(|(id, _)| id))
         .unwrap_or(rest);
     digits.parse().ok()
 }
@@ -1600,7 +1605,7 @@ fn collection_id_of_entry(name: &str) -> Option<u32> {
 /// Copy `from` to `to` and make the copy durable before returning.
 fn copy_file_synced(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::copy(from, to)?;
-    std::fs::File::open(to)?.sync_all()
+    crate::osfs::sync_file(to)
 }
 
 // ---------------------------------------------------------------------------
@@ -1792,7 +1797,7 @@ impl Db {
             }
         }
         if dirty {
-            std::fs::File::open(dir)?.sync_all()?;
+            crate::osfs::sync_dir(dir)?;
             persist_catalog(dir, &registry, cat_lsn, next_id)?;
         }
 
@@ -1804,12 +1809,20 @@ impl Db {
         //     materializes it over whatever is there.
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            if let Some(id) = collection_id_of_entry(&entry.file_name().to_string_lossy())
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if let Some(id) = collection_id_of_entry(&name)
                 && id < next_id
                 && !registry.iter().any(|c| c.id == id)
                 && entry.file_type()?.is_dir()
             {
-                std::fs::remove_dir_all(entry.path())?;
+                crate::osfs::remove_dir_all(&entry.path())?;
+            }
+            if let Some(id) = compact::pointer_id(&name)
+                && id < next_id
+                && !registry.iter().any(|c| c.id == id)
+            {
+                compact::remove_pointer(dir, id)?;
             }
         }
         let next_id = Arc::new(AtomicU32::new(next_id));
