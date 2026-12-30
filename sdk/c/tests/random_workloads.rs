@@ -72,24 +72,35 @@ fn filter(coll: &str, pred: &Pred, rng: &mut Rng, refused: bool) -> (String, Vec
     (text.into(), params)
 }
 
-/// Can a batch carry this INSERT? A row is a map, so no column twice; and an
-/// infinity gets through a batch (a known bug, see `cases.txt`).
-fn fits_a_batch(cols: &[String], rows: &[Vec<Lit>]) -> bool {
+/// Can a batch carry this INSERT? A row is a map, so no column twice. The C
+/// call for a vector takes no column name, so C can't refuse a wrong one. And
+/// an infinity gets through a batch (a known bug, see `cases.txt`).
+fn fits_a_batch(model: &Model, coll: &str, cols: &[String], rows: &[Vec<Lit>]) -> bool {
     let mut names = cols.to_vec();
     names.sort();
     names.dedup();
+    let takes_a_vector = |name: &str| {
+        model.colls.get(coll).is_none_or(|c| {
+            let col = c.schema.cols.iter().find(|c| c.name == name);
+            col.is_some_and(|c| matches!(c.ty, sim::Ty::Vector(_)))
+        })
+    };
     names.len() == cols.len()
-        && !rows
+        && rows
             .iter()
-            .flatten()
-            .any(|v| matches!(v, Lit::BadFloat(f) if f.is_infinite()))
+            .flat_map(|row| cols.iter().zip(row))
+            .all(|(col, v)| match v {
+                Lit::BadFloat(f) => !f.is_infinite(),
+                Lit::Vector(_) => takes_a_vector(col),
+                _ => true,
+            })
 }
 
 /// `op` as an SDK call: usually a statement, sometimes a helper for it.
-fn step_for(op: &Op, rng: &mut Rng, refused: bool) -> Option<Step> {
+fn step_for(op: &Op, model: &Model, rng: &mut Rng, refused: bool) -> Option<Step> {
     match op {
         Op::Insert { coll, cols, rows } | Op::Upsert { coll, cols, rows }
-            if rng.chance(60) && fits_a_batch(cols, rows) =>
+            if rng.chance(60) && fits_a_batch(model, coll, cols, rows) =>
         {
             return Some(Step::Write {
                 upsert: matches!(op, Op::Upsert { .. }),
@@ -248,7 +259,7 @@ fn workload(seed: u64, n_ops: usize) -> String {
     for op in sim::gen_workload(seed, n_ops) {
         let expect = model.apply(&op);
         let refused = matches!(expect, Expect::Error);
-        if let Some(step) = step_for(&op, &mut rng, refused) {
+        if let Some(step) = step_for(&op, &model, &mut rng, refused) {
             let got = c.run(&step);
             if !matches!(step, Step::Reopen | Step::Backup) {
                 let rust = rust_answer(&rust, &op);

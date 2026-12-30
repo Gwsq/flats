@@ -8,25 +8,43 @@
 #
 # sdk/c/tests/random_workloads.rs makes the workloads and holds the C API to the
 # Rust one; the conformance runner of each SDK (sdk/conformance) replays them.
-# They stay in target/sdk-workloads. A failure names the file and the line.
+# They stay in target/sdk-workloads. A failure names the file and the line, and
+# leaves its output in target/sdk-failures/<what failed>.txt.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export FLATS_SDK_SEEDS=${1:-10} FLATS_SDK_OPS=${2:-300}
 export FLATS_SDK_OUT=$PWD/target/sdk-workloads
-rm -rf "$FLATS_SDK_OUT"
-cargo test -q --release --locked -p flats-c --test random_workloads
+failures=$PWD/target/sdk-failures
+rm -rf "$FLATS_SDK_OUT" "$failures"
+mkdir -p "$failures"
+
+# run NAME COMMAND...: keep the output only if it fails.
+status=0
+run() {
+  local name=$1 log=$failures/$1.txt
+  shift
+  echo "== $name"
+  if "$@" 2>&1 | tee "$log"; then
+    rm "$log"
+  else
+    status=1
+    echo "!! $name failed"
+  fi
+}
+
 cargo build -q --release --locked -p flats-c -p flats-node
+run "C and Rust" cargo test -q --release --locked -p flats-c --test random_workloads
+ls "$FLATS_SDK_OUT"/*.txt >/dev/null 2>&1 || exit 1
 
 export FLATS_CONFORMANCE=$FLATS_SDK_OUT
-status=0
+python_sdk() { (cd sdk/python && python3 -m unittest tests.test_conformance); }
 for sdk in ${SDKS:-c python node java}; do
-  echo "== $sdk"
   case $sdk in
-    c) cargo test -q --release --locked -p flats-c --test conformance ;;
-    python) (cd sdk/python && python3 -m unittest tests.test_conformance) ;;
-    node) node --test --test-reporter=dot sdk/node/test/conformance.test.js ;;
-    java) mvn -B -q -f sdk/java/pom.xml package -Dtest=ConformanceTest ;;
+    c) run C cargo test -q --release --locked -p flats-c --test conformance ;;
+    python) run Python python_sdk ;;
+    node) run Node node --test --test-reporter=dot sdk/node/test/conformance.test.js ;;
+    java) run Java mvn -B -q -f sdk/java/pom.xml package -Dtest=ConformanceTest ;;
     *) echo "no SDK called $sdk" >&2; exit 2 ;;
-  esac || { status=1; echo "!! $sdk disagrees with the C API"; }
+  esac
 done
 exit $status

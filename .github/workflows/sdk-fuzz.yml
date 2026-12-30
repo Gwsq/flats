@@ -7,7 +7,8 @@ name: SDK fuzz
 #   * nightly, and on demand: four shards on seeds no other night used.
 #
 # The nightly starts after the one in fuzz.yml, so the two don't compete for
-# runners. A failure uploads the workloads and, nightly, opens an issue.
+# runners. A failure uploads the workloads and, nightly, opens one issue per SDK
+# that failed (fuzz/sdk_report.sh).
 
 on:
   pull_request:
@@ -57,38 +58,40 @@ jobs:
         env:
           SEEDS: ${{ github.event_name == 'pull_request' && '10' || github.event.inputs.seeds || '300' }}
         run: |
-          set -o pipefail
           export FLATS_SIM_SEED_BASE=$(( (${{ github.run_number }} * 4 + ${{ matrix.shard }}) * 100000 ))
           echo "seeds from $FLATS_SIM_SEED_BASE"
-          fuzz/sdk_diff.sh "$SEEDS" 400 2>&1 | tee sdk-diff.log
+          fuzz/sdk_diff.sh "$SEEDS" 400
+      - name: upload what failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-failures-workloads-${{ matrix.shard }}
+          path: target/sdk-failures
+          if-no-files-found: ignore
       - name: upload the workloads
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: sdk-workloads-${{ matrix.shard }}
-          path: |
-            sdk-diff.log
-            target/sdk-workloads
+          path: target/sdk-workloads
           if-no-files-found: ignore
 
   report:
-    name: open an issue for nightly failures
+    name: open issues for nightly failures
     needs: [sdks]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       issues: write
     steps:
-      - name: File one issue, unless one is open
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: failures
+          pattern: sdk-failures-*
+      - name: one issue per SDK that failed
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          title="Nightly SDK fuzz failed"
-          open=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')
-          if [ -n "$open" ]; then
-            gh issue comment "$open" --body "Again: $RUN_URL"
-          else
-            gh issue create --title "$title" --body "$RUN_URL"
-          fi
+        run: fuzz/sdk_report.sh failures "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
