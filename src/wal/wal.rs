@@ -1086,7 +1086,7 @@ fn truncate_wal(file: &mut File, path: &Path, up_to: u64) -> io::Result<()> {
         }
     }
 
-    let tmp = path.with_extension("log.tmp");
+    let tmp = path.with_file_name(TMP_FILE);
     {
         let mut tf = OpenOptions::new()
             .write(true)
@@ -1098,7 +1098,14 @@ fn truncate_wal(file: &mut File, path: &Path, up_to: u64) -> io::Result<()> {
         tf.sync_all()?;
     }
     fail_point!("wal.truncate.before_rename");
-    crate::osfs::rename(&tmp, path)?;
+    if let Err(e) = crate::osfs::rename(&tmp, path) {
+        // The old log stays in use and moves on; the copy must not outlive
+        // that, or a later open could take it for the newer one.
+        if path.exists() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return Err(e);
+    }
     // The rename must be durable before anything is appended to the new file:
     // if a power cut lost it, the directory would still name the OLD log, and
     // every write acknowledged into the new one would be gone
@@ -1274,6 +1281,27 @@ fn recover<A: Apply>(
         next_lsn,
         valid_len: Some(valid_len),
     })
+}
+
+/// The names [`crate::metadata::finish_replace`] needs.
+pub(crate) const FILE: &str = "wal.log";
+pub(crate) const TMP_FILE: &str = "wal.log.tmp";
+
+/// Whether the log at `path` is complete: a header this build reads, then
+/// valid frames up to the very end.
+pub(crate) fn is_whole(path: &Path) -> io::Result<bool> {
+    let mut header = [0u8; WAL_HEADER_BYTES];
+    let mut file = File::open(path)?;
+    let version = match read_exact_or_eof(&mut file, &mut header)? {
+        ReadOutcome::Full if header.starts_with(WAL_MAGIC) => le_u32(&header, 4),
+        _ => return Ok(false),
+    };
+    let mut end = WAL_HEADER_BYTES as u64;
+    walk(path, |_, payload| {
+        end += (HEADER_BYTES + payload.len()) as u64;
+        Ok(())
+    })?;
+    Ok((WAL_MIN_VERSION..=WAL_VERSION).contains(&version) && end == file.metadata()?.len())
 }
 
 /// Make a new, empty log at `path`, durable under its name on return.

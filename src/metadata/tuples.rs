@@ -76,6 +76,18 @@ const VERSION: u32 = 3;
 const SNAP_FILE: &str = "tuples.snap";
 const TMP_FILE: &str = "tuples.snap.tmp";
 
+/// See [`crate::metadata::finish_replace`].
+pub(crate) fn finish_replace(dir: &Path) -> std::io::Result<bool> {
+    crate::metadata::finish_replace(dir, TMP_FILE, SNAP_FILE, |tmp| {
+        crate::metadata::snapshot_is_whole(tmp, MAGIC)
+    })
+}
+
+/// See [`crate::metadata::clear_leftover`].
+pub(crate) fn clear_leftover(dir: &Path) -> std::io::Result<()> {
+    crate::metadata::clear_leftover(dir, TMP_FILE, SNAP_FILE)
+}
+
 use crate::metadata::crc32;
 
 /// One ordinal's storage cell.

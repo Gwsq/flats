@@ -72,6 +72,49 @@ pub(crate) fn frame_for_fuzz(magic: &[u8; 4], version: u32, data: &[u8]) -> Vec<
     out
 }
 
+/// Finish a replacement a power cut caught halfway: NTFS can have removed
+/// `name` and not yet have given `tmp` that name. `tmp` was made durable before
+/// the rename began, so if `is_whole` agrees, it IS the new file. Returns
+/// whether it was moved into place.
+///
+/// Never when `name` exists: that replacement didn't happen, or had not begun.
+/// And `tmp` is never an old leftover, which would undo later writes, because
+/// every successful open clears those ([`clear_leftover`]).
+pub(crate) fn finish_replace(
+    dir: &std::path::Path,
+    tmp: &str,
+    name: &str,
+    is_whole: impl FnOnce(&std::path::Path) -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
+    let (from, to) = (dir.join(tmp), dir.join(name));
+    if to.exists() || !from.exists() || !is_whole(&from)? {
+        return Ok(false);
+    }
+    crate::osfs::rename(&from, &to)?;
+    crate::osfs::sync_dir(dir)?;
+    Ok(true)
+}
+
+/// Delete `tmp`, left by a replacement of `name` that never happened. A no-op
+/// unless both exist.
+pub(crate) fn clear_leftover(dir: &std::path::Path, tmp: &str, name: &str) -> std::io::Result<()> {
+    let from = dir.join(tmp);
+    if !from.exists() || !dir.join(name).exists() {
+        return Ok(());
+    }
+    std::fs::remove_file(from)?;
+    crate::osfs::sync_dir(dir)
+}
+
+/// Whether the snapshot file at `path` has the right magic and checksum.
+pub(crate) fn snapshot_is_whole(path: &std::path::Path, magic: &[u8; 4]) -> std::io::Result<bool> {
+    let bytes = std::fs::read(path)?;
+    Ok(bytes.starts_with(magic)
+        && bytes
+            .split_last_chunk::<4>()
+            .is_some_and(|(body, crc)| crc32(body) == u32::from_le_bytes(*crc)))
+}
+
 /// Shared CRC-32 over a byte slice — the integrity check trailing every
 /// snapshot file (metadata.snap, tuples.snap, catalog.snap).
 pub(crate) fn crc32(bytes: &[u8]) -> u32 {
@@ -84,8 +127,8 @@ pub(crate) fn crc32(bytes: &[u8]) -> u32 {
 /// file, make its bytes durable, atomically rename over the live snapshot,
 /// then fsync the directory so the rename itself survives a crash. A crash at
 /// ANY point leaves either the old complete snapshot or the new complete one —
-/// never a torn file. (A leftover .tmp from a crash is simply overwritten by
-/// the next checkpoint and never read by open().)
+/// never a torn file. Except on NTFS, where a power cut can leave neither
+/// under the live name, only the complete .tmp: see [`finish_replace`].
 pub(crate) fn write_snapshot_atomic(
     dir: &std::path::Path,
     tmp_name: &str,

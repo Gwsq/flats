@@ -273,7 +273,10 @@ fn open_collection(
     // An interrupted compaction can leave the directory mid-swap; resolve that
     // first. A no-op otherwise.
     compact::settle(dir, cfg.id)?;
-    open_collection_with(&compact::home_dir(dir, cfg.id)?, cfg, salvage, must_exist)
+    let home = compact::home_dir(dir, cfg.id)?;
+    crate::metadata::index::finish_replace(&home)?;
+    crate::metadata::tuples::finish_replace(&home)?;
+    open_collection_with(&home, cfg, salvage, must_exist)
 }
 
 /// The watermark `open_collection` reports for a collection salvage had to
@@ -1402,7 +1405,7 @@ const CATALOG_VERSION: u32 = 5;
 const CATALOG_V4: u32 = 4;
 const CATALOG_V3: u32 = 3;
 const CATALOG_FILE: &str = "catalog.snap";
-const WAL_FILE: &str = "wal.log";
+const WAL_FILE: &str = crate::wal::wal::FILE;
 const CATALOG_TMP: &str = "catalog.snap.tmp";
 
 fn encode_catalog(registry: &[CollectionConfig], last_lsn: u64, next_id: u32) -> Result<Vec<u8>> {
@@ -1617,7 +1620,7 @@ fn create_dir_durably(dir: &Path) -> io::Result<()> {
 }
 
 /// Persist the registry with the shared tmp → fsync → rename → dir-fsync
-/// dance (a leftover garbage .tmp from a crash is overwritten, never read).
+/// dance.
 fn persist_catalog(
     dir: &Path,
     registry: &[CollectionConfig],
@@ -1829,6 +1832,17 @@ impl Db {
         // FIRST, before reading or writing anything: one handle per directory.
         let lock = lock_directory(dir)?;
 
+        // Before anything asks whether a file is missing.
+        crate::metadata::finish_replace(dir, CATALOG_TMP, CATALOG_FILE, |tmp| {
+            crate::metadata::snapshot_is_whole(tmp, CATALOG_MAGIC)
+        })?;
+        crate::metadata::finish_replace(
+            dir,
+            crate::wal::wal::TMP_FILE,
+            WAL_FILE,
+            crate::wal::wal::is_whole,
+        )?;
+
         // 0. The registry: persisted catalog ∪ caller-supplied configs.
         //    (Runtime registration goes through the WAL — `create_collection`;
         //    this open-time path exists for embedders that declare their
@@ -2021,6 +2035,16 @@ impl Db {
             next_id: Arc::clone(&next_id),
         };
         let wal = Wal::start_after(&wal_path, applier, skip_through, highest_lsn)?;
+
+        // 3b. Nothing is checkpointing yet, so a `.tmp` now is a leftover.
+        crate::metadata::clear_leftover(dir, CATALOG_TMP, CATALOG_FILE)?;
+        crate::metadata::clear_leftover(dir, crate::wal::wal::TMP_FILE, WAL_FILE)?;
+        for id in catalog_snapshot(&catalog).keys() {
+            compact::clear_leftover_pointer(dir, *id)?;
+            let home = compact::home_dir(dir, *id)?;
+            crate::metadata::index::clear_leftover(&home)?;
+            crate::metadata::tuples::clear_leftover(&home)?;
+        }
 
         // 4. Seed each ordinal allocator from the post-recovery high-water mark
         //    (read via the reader — recovery has already run on this thread).

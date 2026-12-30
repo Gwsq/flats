@@ -327,7 +327,11 @@ const POINTER_BYTES: usize = 20;
 /// The generation `collection-{id}.current` names; `None` when there is no
 /// such file, which means the canonical directory is the collection.
 fn read_pointer(dir: &Path, id: u32) -> Result<Option<u64>> {
-    let bytes = match fs::read(dir.join(pointer_name(id))) {
+    read_pointer_at(&dir.join(pointer_name(id)), id)
+}
+
+fn read_pointer_at(path: &Path, id: u32) -> Result<Option<u64>> {
+    let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
@@ -366,6 +370,40 @@ fn write_pointer(dir: &Path, id: u32, n: u64) -> Result<()> {
 
 /// Delete the pointer file and any half-written one. Missing is fine. The
 /// caller syncs `dir`.
+/// A `.tmp` pointer beside the real one is a flip that never happened.
+pub(super) fn clear_leftover_pointer(dir: &Path, id: u32) -> io::Result<()> {
+    let name = pointer_name(id);
+    crate::metadata::clear_leftover(dir, &format!("{name}.tmp"), &name)
+}
+
+/// A power cut on NTFS can lose the pointer while it is being replaced,
+/// leaving the new one under its `.tmp` name. Without a pointer every
+/// generation looks like an unfinished copy, to be deleted, so put it back; or
+/// refuse, if the generations are all there is and nothing says which counts.
+fn recover_pointer(dir: &Path, id: u32) -> Result<()> {
+    let name = pointer_name(id);
+    if dir.join(&name).exists() {
+        return Ok(());
+    }
+    let tmp = format!("{name}.tmp");
+    let canonical = collection_dir(dir, id).exists() || retired_dir(dir, id).exists();
+    let next = read_pointer_at(&dir.join(&tmp), id).ok().flatten();
+    crate::metadata::finish_replace(dir, &tmp, &name, |_| {
+        // Generation 1 replaces no pointer, so beside the canonical directory
+        // its `.tmp` is a flip that never committed. From 2 on there was a
+        // pointer to lose.
+        Ok(next.is_some_and(|n| (n > 1 || !canonical) && generation_dir(dir, id, n).exists()))
+    })?;
+    if !canonical && !dir.join(&name).exists() && !generation_dirs(dir, id)?.is_empty() {
+        return Err(Error::CorruptSnapshot(format!(
+            "{name} is missing, and without it nothing says which copy of \
+             collection-{id} is the current one. Nothing of it was deleted; \
+             restore a backup"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn remove_pointer(dir: &Path, id: u32) -> io::Result<()> {
     let name = pointer_name(id);
     for path in [dir.join(format!("{name}.tmp")), dir.join(name)] {
@@ -475,6 +513,7 @@ pub(super) fn settle(dir: &Path, id: u32) -> Result<()> {
 /// the current generation to the canonical directory, and delete the others.
 /// Returns whether anything changed; the caller syncs `dir`.
 fn settle_pointer(dir: &Path, id: u32) -> Result<bool> {
+    recover_pointer(dir, id)?;
     let current = read_pointer(dir, id)?;
     let live = collection_dir(dir, id);
     let mut changed = false;

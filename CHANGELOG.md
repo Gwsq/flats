@@ -75,6 +75,8 @@ follow [docs/versioning.md](docs/versioning.md).
   - a missing `wal.log` was replaced by an empty one without a word, losing the
     writes since the last checkpoint; it is now refused, and
     `Db::open_salvage` keeps what was checkpointed;
+  - on Windows, a power cut while a file was being replaced could leave only
+    its complete `.tmp`, which was ignored; open now finishes the replacement;
   - a crash between a checkpoint's two metadata snapshots could open with
     rows whose values were missing (the metadata index is now checkpointed
     last);
